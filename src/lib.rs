@@ -1,0 +1,16 @@
+pub mod actions;
+pub mod bookmarks;
+pub mod browse;
+pub mod entry;
+pub mod filesystem;
+pub mod handoff;
+pub mod jobs;
+pub mod locale;
+pub mod location;
+pub mod menu;
+pub mod prefs;
+pub mod properties;
+pub mod selection;
+pub mod sort;
+pub mod trash;
+pub mod ui;
