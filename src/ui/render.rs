@@ -12,9 +12,9 @@ use gtk4::glib;
 use gtk4::glib::translate::{IntoGlib, ToGlibPtr};
 use gtk4::prelude::*;
 use gtk4::{
-    AccessibleTristate, Align, Box as GtkBox, Button as GtkButton, Entry as GtkEntry,
-    EventControllerKey, FlowBox, GestureClick, Image, Label, Orientation, PolicyType, Popover,
-    ProgressBar, PropagationPhase, ScrolledWindow, SelectionMode, Separator, Window,
+    Align, Box as GtkBox, Button as GtkButton, Entry as GtkEntry, EventControllerKey, FlowBox,
+    GestureClick, Image, Label, Orientation, PolicyType, Popover, ProgressBar, PropagationPhase,
+    ScrolledWindow, SelectionMode, Separator, Window,
 };
 use luwe_sdk_controls as sdk;
 use luwe_sdk_controls::MessageSeverity;
@@ -42,8 +42,9 @@ use crate::sort::{SortDirection, SortField, SortOrder};
 use crate::trash::TrashService;
 use crate::ui::collection;
 use crate::ui::{
-    accessibility, tokens, ActiveJobRun, ActiveJobs, App, MenuTarget, PromptState, SharedApp,
-    ViewBinding,
+    accessibility, ActiveJobRun, ActiveJobs, App, Capability, MaterialState, MaterialSurface,
+    MenuTarget, PresentationPreferences, PromptState, SharedApp, SurfaceCapabilities,
+    ThemePreference, ViewBinding,
 };
 
 const DIALOG_WINDOW: &str = "dialog-window";
@@ -149,6 +150,35 @@ fn window_control_buttons(root: &impl IsA<gtk4::Widget>) -> Vec<gtk4::Widget> {
         }));
     }
     buttons
+}
+
+fn find_gesture_click(widget: &gtk4::Widget, button: u32) -> Option<GestureClick> {
+    let controllers = widget.observe_controllers();
+    (0..controllers.n_items())
+        .filter_map(|index| controllers.item(index))
+        .filter_map(|item| item.downcast::<GestureClick>().ok())
+        .find(|gesture| gesture.button() == button)
+}
+
+fn find_key_controller(widget: &gtk4::Widget) -> Option<EventControllerKey> {
+    let controllers = widget.observe_controllers();
+    (0..controllers.n_items())
+        .filter_map(|index| controllers.item(index))
+        .find_map(|item| item.downcast::<EventControllerKey>().ok())
+}
+
+fn row_marker_text(row: &gtk4::Widget) -> Option<String> {
+    collect_widgets(row, &|widget| widget.has_css_class("files-selection-mark"))
+        .into_iter()
+        .find_map(|widget| widget.downcast::<Label>().ok())
+        .map(|label| label.text().to_string())
+}
+
+fn row_name_text(row: &gtk4::Widget) -> Option<String> {
+    collect_widgets(row, &|widget| widget.has_css_class("files-row-name"))
+        .into_iter()
+        .find_map(|widget| widget.downcast::<Label>().ok())
+        .map(|label| label.text().to_string())
 }
 
 fn drain_main_loop(rounds: usize) {
@@ -372,7 +402,8 @@ impl ChildContainer for FlowBox {
 }
 
 fn add_view(app: &mut App, container: &impl ChildContainer, model: sdk::ControlModel) {
-    match sdk::Control::bind(model, tokens(), accessibility(), 0) {
+    let tokens = app.display_tokens();
+    match sdk::Control::bind(model, tokens, accessibility(), 0) {
         Ok(view) => {
             container.append_child(view.widget());
             app.bar_views.push(view);
@@ -524,10 +555,49 @@ fn add_button_reason(container: &impl ChildContainer, name: &str, reason: &str) 
     label.set_focusable(false);
     label.set_valign(Align::Center);
     label.set_xalign(0.0);
-    label.set_wrap(true);
-    label.set_width_chars(5);
-    label.set_max_width_chars(5);
+    label.set_wrap(false);
+    label.set_max_width_chars(24);
     container.append_child(&label);
+}
+
+fn configure_command_reasons(content: &GtkBox, narrow: bool) {
+    let mut child = content.first_child();
+    while let Some(widget) = child {
+        if let Some(label) = widget.downcast_ref::<Label>() {
+            if label.widget_name().starts_with("reason:focus:action:") {
+                if narrow {
+                    label.set_wrap(false);
+                    label.set_size_request(-1, -1);
+                    label.set_max_width_chars(24);
+                } else {
+                    label.set_wrap(true);
+                    label.set_size_request(40, -1);
+                    label.set_max_width_chars(5);
+                }
+            }
+        }
+        child = widget.next_sibling();
+    }
+}
+
+fn add_nav_action(
+    shared: &SharedApp,
+    container: &impl ChildContainer,
+    name: &str,
+    label: &str,
+    icon_name: &str,
+    state: ButtonState<'_>,
+    on_activate: impl Fn(&mut App) + 'static,
+) {
+    let button = visual_button(name, label, "", Some(icon_name), 18, &[]);
+    if !state.enabled {
+        button.set_sensitive(false);
+        let reason = state.reason.unwrap_or("不可用");
+        button.set_tooltip_text(Some(reason));
+        button.update_property(&[Property::Description(reason)]);
+    }
+    connect_visual_click(shared, &button, on_activate);
+    container.append_child(&button);
 }
 
 fn add_plain_button(
@@ -551,65 +621,54 @@ fn add_plain_button(
     )
 }
 
-fn add_switch_button(
-    shared: &SharedApp,
+fn add_switch_control(
+    app: &mut App,
     container: &impl ChildContainer,
-    name: &str,
     accessible_label: &str,
-    visual_label: &str,
     checked: bool,
     on_switch: impl Fn(&mut App, bool) + 'static,
-) -> GtkButton {
-    let button = GtkButton::new();
-    button.set_widget_name(name);
-    button.add_css_class("files-visual-button");
-    button.add_css_class("files-switch-button");
-    if checked {
-        button.add_css_class("files-switch-on");
+) {
+    let action_id = "action.hidden";
+    app.bindings.insert(
+        action_id.to_string(),
+        ViewBinding::Switch(Rc::new(on_switch)),
+    );
+    let model = sdk::Switch {
+        control_id: sdk::ControlId::new("hidden-files"),
+        action_id: sdk::ActionId::new(action_id),
+        label: accessible_label.to_string(),
+        checked,
+        availability: sdk::Availability::Enabled,
+        status: sdk::BusinessStatus::Idle,
+        helper_text: None,
+        direction: sdk::Direction::Ltr,
+    };
+    let tokens = app.display_tokens();
+    match sdk::Control::bind_switch(
+        model,
+        tokens,
+        accessibility(),
+        0,
+        crate::locale::switch_state_labels(),
+    ) {
+        Ok(view) => {
+            view.widget().set_size_request(176, -1);
+            container.append_child(view.widget());
+            app.bar_views.push(view);
+        }
+        Err(error) => {
+            let label = Label::new(Some(&format!("控件错误：{error}")));
+            label.add_css_class("files-error-text");
+            container.append_child(&label);
+        }
     }
-    let visual = GtkBox::new(Orientation::Horizontal, 8);
-    visual.add_css_class("files-control-visual");
-    visual.set_halign(Align::Center);
-    visual.set_valign(Align::Center);
-    let label = Label::new(Some(visual_label));
-    label.add_css_class("files-control-label");
-    visual.append(&label);
-    let state_label = Label::new(Some(if checked { "开" } else { "关" }));
-    state_label.add_css_class("files-switch-state");
-    visual.append(&state_label);
-    let track = GtkBox::new(Orientation::Horizontal, 0);
-    track.add_css_class("files-switch-track");
-    track.set_valign(Align::Center);
-    let thumb = GtkBox::new(Orientation::Horizontal, 0);
-    thumb.add_css_class("files-switch-thumb");
-    thumb.set_valign(Align::Center);
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    if checked {
-        track.append(&spacer);
-        track.append(&thumb);
-    } else {
-        track.append(&thumb);
-        track.append(&spacer);
-    }
-    visual.append(&track);
-    button.set_child(Some(&visual));
-    button.update_property(&[Property::Label(accessible_label)]);
-    button.update_state(&[State::Checked(if checked {
-        AccessibleTristate::True
-    } else {
-        AccessibleTristate::False
-    })]);
-    let on_switch = Rc::new(on_switch);
-    connect_visual_click(shared, &button, move |app| on_switch(app, !checked));
-    container.append_child(&button);
-    button
 }
 
 fn focusable_heading(text: &str, name: &str, css: &str) -> GtkBox {
     let heading = GtkBox::new(Orientation::Horizontal, 0);
     heading.set_focusable(true);
     heading.set_widget_name(name);
+    heading.add_css_class("files-focus-ring");
     heading.set_accessible_role(gtk4::AccessibleRole::Heading);
     let label = Label::new(Some(text));
     label.add_css_class(css);
@@ -661,6 +720,7 @@ pub fn render_all(shared: &SharedApp) {
     build_popovers(shared, &mut app);
     build_dialog(shared, &mut app);
     sync_search_bar(&app);
+    app.apply_presentation_classes();
     let focus = app.focus_after_render.take();
     let weak = Rc::downgrade(shared);
     drop(app);
@@ -701,6 +761,7 @@ pub fn render_dynamic(shared: &SharedApp) {
     build_popovers(shared, &mut app);
     build_dialog(shared, &mut app);
     sync_search_bar(&app);
+    app.apply_presentation_classes();
     let focus = app.focus_after_render.take();
     let weak = Rc::downgrade(shared);
     drop(app);
@@ -729,8 +790,9 @@ fn build_title(shared: &SharedApp, app: &mut App) {
         return;
     }
     let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.add_css_class("files-header-row");
     row.set_hexpand(true);
-    add_visual_button(
+    let sidebar_toggle = add_visual_button(
         shared,
         &row,
         "toggle-sidebar",
@@ -742,10 +804,11 @@ fn build_title(shared: &SharedApp, app: &mut App) {
         &[],
         |app| app.toggle_sidebar(),
     );
+    sidebar_toggle.add_css_class("files-header-link");
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     row.append(&spacer);
-    add_visual_button(
+    let properties_toggle = add_visual_button(
         shared,
         &row,
         "toggle-properties",
@@ -757,6 +820,7 @@ fn build_title(shared: &SharedApp, app: &mut App) {
         &[],
         |app| app.toggle_properties(),
     );
+    properties_toggle.add_css_class("files-header-action");
     bar.append(&row);
     let page_title = if app.state.mode == crate::ui::Mode::Trash {
         "回收站".to_string()
@@ -773,6 +837,9 @@ fn build_title(shared: &SharedApp, app: &mut App) {
 }
 
 fn layout_nav_row(app: &mut App) {
+    app.ui
+        .nav_row
+        .set_visible(!(app.state.narrow && app.state.network_panel.is_some()));
     app.ui.nav_row.set_orientation(if app.state.narrow {
         Orientation::Vertical
     } else {
@@ -908,24 +975,32 @@ fn build_path_bar(shared: &SharedApp, app: &mut App) {
     folder_icon.add_css_class("files-icon-folder");
     field.append(&folder_icon);
     if !overflow.is_empty() {
-        field.append(&crumb_button(shared, "更多路径", "more-paths", |app| {
+        let more = crumb_button(shared, "更多路径", "more-paths", |app| {
             app.state.more_paths_open = true;
             app.state.context_menu = None;
             app.state.sort_popover_open = false;
             app.focus_after_render = Some("more-paths-first".to_string());
-        }));
+        });
+        more.add_css_class("files-crumb-ancestor");
+        field.append(&more);
         field.append(&path_separator());
     }
     for (index, crumb) in visible.iter().enumerate() {
         let target = crumb.location.clone();
-        field.append(&crumb_button(
+        let button = crumb_button(
             shared,
             &crumb.label,
             &format!("crumb-{index}"),
             move |app| {
                 app.navigate(target.clone(), true);
             },
-        ));
+        );
+        if index + 1 == visible.len() {
+            button.add_css_class("files-crumb-current");
+        } else {
+            button.add_css_class("files-crumb-ancestor");
+        }
+        field.append(&button);
         if index + 1 < visible.len() {
             field.append(&path_separator());
         }
@@ -1016,53 +1091,41 @@ fn append_path_nav_buttons(
     app: &mut App,
     location: &Location,
 ) {
-    add_visual_button(
+    add_nav_action(
         shared,
         container,
         "action.back",
         "返回",
-        "",
-        Some("go-previous-symbolic"),
-        18,
+        "go-previous-symbolic",
         ButtonState::when(app.state.browse.can_go_back(), "没有可返回的历史"),
-        &[],
         |app| app.back(),
     );
-    add_visual_button(
+    add_nav_action(
         shared,
         container,
         "action.forward",
         "前进",
-        "",
-        Some("go-next-symbolic"),
-        18,
+        "go-next-symbolic",
         ButtonState::when(app.state.browse.can_go_forward(), "没有可前进的历史"),
-        &[],
         |app| app.forward(),
     );
-    add_visual_button(
+    add_nav_action(
         shared,
         container,
         "action.refresh",
         "刷新",
-        "",
-        Some("view-refresh-symbolic"),
-        18,
+        "view-refresh-symbolic",
         ButtonState::enabled(),
-        &[],
         |app| app.refresh(),
     );
     if let Some(parent) = location::parent_location(location) {
-        add_visual_button(
+        add_nav_action(
             shared,
             container,
             "parent-dir",
             "上一级",
-            "",
-            Some("go-up-symbolic"),
-            18,
+            "go-up-symbolic",
             ButtonState::enabled(),
-            &[],
             move |app| app.navigate(parent.clone(), true),
         );
     }
@@ -1170,6 +1233,7 @@ fn add_command_button(
         on_activate,
     );
     if let Some(visual) = button.child().and_downcast::<GtkBox>() {
+        visual.set_spacing(4);
         let mut child = visual.first_child();
         while let Some(widget) = child {
             if let Some(label) = widget.downcast_ref::<Label>() {
@@ -1203,8 +1267,8 @@ fn sort_button_label(sort: SortOrder, narrow: bool) -> String {
 fn build_command_bar(shared: &SharedApp, app: &mut App) {
     let bar = app.ui.command_bar.clone();
     let narrow = app.state.narrow;
-    let content = GtkBox::new(Orientation::Horizontal, 2);
-    content.set_hexpand(true);
+    let content = GtkBox::new(Orientation::Horizontal, 0);
+    content.set_hexpand(false);
     content.set_valign(Align::Center);
 
     if app.state.mode == crate::ui::Mode::Trash {
@@ -1455,26 +1519,23 @@ fn build_command_bar(shared: &SharedApp, app: &mut App) {
         spacer.set_hexpand(true);
         spacer.set_size_request(8, -1);
         content.append(&spacer);
-        add_switch_button(
-            shared,
+        add_switch_control(
+            app,
             &content,
-            "focus:action:action.hidden",
             "显示隐藏文件",
-            if narrow {
-                "隐藏文件"
-            } else {
-                "显示隐藏文件"
-            },
             browse.show_hidden(),
             |app, desired| app.set_hidden(desired),
         );
     }
+
+    configure_command_reasons(&content, narrow);
 
     let scroller = ScrolledWindow::new();
     scroller.add_css_class("files-command-scroller");
     scroller.set_policy(PolicyType::Automatic, PolicyType::Never);
     scroller.set_propagate_natural_height(true);
     scroller.set_min_content_height(48);
+    scroller.set_vexpand(false);
     scroller.set_hexpand(true);
     scroller.set_child(Some(&content));
     bar.append(&scroller);
@@ -1556,6 +1617,7 @@ fn add_nav_item(
     );
     if current {
         button.add_css_class("files-nav-current");
+        attach_current_pill(&button);
     }
     button.update_state(&[State::Selected(Some(current))]);
     if enabled {
@@ -1565,6 +1627,18 @@ fn add_nav_item(
             "位置"
         })]);
     }
+}
+
+fn attach_current_pill(button: &GtkButton) {
+    let Some(visual) = button.child().and_downcast::<GtkBox>() else {
+        return;
+    };
+    let pill = GtkBox::new(Orientation::Vertical, 0);
+    pill.add_css_class("files-current-pill");
+    pill.set_valign(Align::Center);
+    pill.set_size_request(3, 20);
+    visual.prepend(&pill);
+    visual.set_spacing(6);
 }
 
 fn build_sidebar(shared: &SharedApp, app: &mut App) {
@@ -1639,6 +1713,7 @@ fn build_sidebar(shared: &SharedApp, app: &mut App) {
         );
         if bookmark.location == current_location {
             button.add_css_class("files-bookmark-current");
+            attach_current_pill(&button);
         }
         let is_current = bookmark.location == current_location;
         button.update_state(&[State::Selected(Some(is_current))]);
@@ -1696,9 +1771,6 @@ fn build_center(shared: &SharedApp, app: &mut App) {
         subtitle.set_xalign(0.0);
         title_row.append(&subtitle);
         center.append(&title_row);
-    } else if app.state.network_panel.is_some() {
-        let heading = focusable_heading("网络位置", "network-panel-title", "files-pane-title");
-        center.append(&heading);
     }
 
     if app.state.mode == crate::ui::Mode::Trash {
@@ -1708,11 +1780,9 @@ fn build_center(shared: &SharedApp, app: &mut App) {
     } else {
         match app.state.browse.status().clone() {
             BrowseStatus::Loading => {
-                let loading = Label::new(Some("正在读取目录…"));
-                loading.add_css_class("files-secondary");
-                loading.set_vexpand(true);
-                loading.set_valign(Align::Center);
-                center.append(&loading);
+                let (card, _) =
+                    state_card("loading-state", "正在读取工作卷", "等待当前目录", "", None);
+                center.append(&card);
             }
             BrowseStatus::Unavailable { reason } => {
                 build_unavailable(shared, app, &center, &reason);
@@ -1758,59 +1828,92 @@ fn attach_blank_to(
     container.add_controller(click);
 }
 
+fn state_card(
+    name: &str,
+    title_text: &str,
+    detail_text: &str,
+    tone_class: &str,
+    icon_name: Option<&str>,
+) -> (GtkBox, GtkBox) {
+    let card = GtkBox::new(Orientation::Horizontal, 12);
+    card.set_widget_name(name);
+    card.add_css_class("files-state-card");
+    if !tone_class.is_empty() {
+        card.add_css_class(tone_class);
+    }
+    card.set_halign(Align::Fill);
+    card.set_hexpand(true);
+    card.set_margin_top(6);
+    card.set_margin_bottom(6);
+    card.set_margin_start(12);
+    card.set_margin_end(12);
+    if let Some(icon_name) = icon_name {
+        let icon = Image::from_icon_name(icon_name);
+        icon.set_pixel_size(20);
+        icon.set_valign(Align::Start);
+        icon.set_halign(Align::Start);
+        icon.add_css_class("files-state-icon");
+        card.append(&icon);
+    }
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    text.set_valign(Align::Center);
+    let title = Label::new(Some(title_text));
+    title.add_css_class("files-state-title");
+    title.set_xalign(0.0);
+    title.set_halign(Align::Start);
+    text.append(&title);
+    if !detail_text.is_empty() {
+        let detail = Label::new(Some(detail_text));
+        detail.add_css_class("files-state-detail");
+        detail.set_xalign(0.0);
+        detail.set_halign(Align::Start);
+        detail.set_wrap(true);
+        text.append(&detail);
+    }
+    card.append(&text);
+    let actions = GtkBox::new(Orientation::Horizontal, 6);
+    actions.set_valign(Align::Center);
+    actions.set_halign(Align::End);
+    card.append(&actions);
+    (card, actions)
+}
+
 fn build_empty(shared: &SharedApp, app: &mut App, center: &GtkBox) {
-    let state = GtkBox::new(Orientation::Vertical, 8);
-    state.set_widget_name("empty-state");
-    state.set_vexpand(true);
-    state.set_hexpand(true);
-    state.set_valign(Align::Center);
-    state.set_halign(Align::Center);
-    let title = Label::new(Some("此目录为空"));
-    title.add_css_class("files-empty-title");
-    state.append(&title);
     let local = app.state.browse.location().local_path().is_some();
     let hidden_count = app.state.browse.all_entries().len();
-    let detail_text = if local && hidden_count > 0 {
-        format!("当前目录没有可见项目；{hidden_count} 个隐藏项，可打开「显示隐藏文件」查看")
+    let detail_text = if hidden_count > 0 && local {
+        format!("当前没有选中项目；{hidden_count} 个隐藏项目")
     } else if local {
-        "当前目录没有项目。可在空白处右键新建文件夹。".to_string()
+        "当前没有选中项目".to_string()
     } else {
-        "此网络位置当前为空（只读浏览）".to_string()
+        "只读浏览".to_string()
     };
-    let detail = Label::new(Some(&detail_text));
-    detail.add_css_class("files-secondary");
-    detail.set_wrap(true);
-    detail.set_justify(gtk4::Justification::Center);
-    state.append(&detail);
+    let (state, actions) = state_card("empty-state", "此目录为空", &detail_text, "", None);
     let local_dir = app
         .state
         .browse
         .location()
         .local_path()
         .map(|path| path.to_path_buf());
+    if let Some(dir) = &local_dir {
+        add_plain_button(shared, &actions, "新建文件夹", "empty-new-folder", {
+            let dir = dir.clone();
+            move |app| app.request_new_folder_in(dir.clone())
+        });
+    }
     attach_blank_to(shared, &state, local_dir);
-    state.update_property(&[Property::Label("此目录为空")]);
+    state.update_property(&[
+        Property::Label("此目录为空"),
+        Property::Description(&detail_text),
+    ]);
     center.append(&state);
 }
 
 fn build_no_match(shared: &SharedApp, app: &mut App, center: &GtkBox, query: &str) {
-    let state = GtkBox::new(Orientation::Vertical, 8);
-    state.set_widget_name("nomatch-state");
-    state.set_vexpand(true);
-    state.set_hexpand(true);
-    state.set_valign(Align::Center);
-    state.set_halign(Align::Center);
-    let title = Label::new(Some("无匹配"));
-    title.add_css_class("files-empty-title");
-    state.append(&title);
-    let detail = Label::new(Some(&format!(
-        "没有名称以「{query}」开头的项目（仅当前目录）"
-    )));
-    detail.add_css_class("files-secondary");
-    detail.set_wrap(true);
-    detail.set_justify(gtk4::Justification::Center);
-    state.append(&detail);
-    add_plain_button(shared, &state, "清除查询", "nomatch-clear", |app| {
+    let detail_text = format!("查询 {query}");
+    let (state, actions) = state_card("nomatch-state", "没有匹配的名称", &detail_text, "", None);
+    add_plain_button(shared, &actions, "清除查询", "nomatch-clear", |app| {
         app.clear_query();
     });
     let local_dir = app
@@ -1820,7 +1923,10 @@ fn build_no_match(shared: &SharedApp, app: &mut App, center: &GtkBox, query: &st
         .local_path()
         .map(|path| path.to_path_buf());
     attach_blank_to(shared, &state, local_dir);
-    state.update_property(&[Property::Label("无匹配")]);
+    state.update_property(&[
+        Property::Label("没有匹配的名称"),
+        Property::Description(&detail_text),
+    ]);
     center.append(&state);
 }
 
@@ -1830,39 +1936,87 @@ fn build_unavailable(
     center: &GtkBox,
     reason: &crate::browse::UnavailableReason,
 ) {
-    let state = GtkBox::new(Orientation::Vertical, 8);
-    state.set_widget_name("unavailable-state");
-    state.set_vexpand(true);
-    state.set_hexpand(true);
-    state.set_valign(Align::Center);
-    state.set_halign(Align::Center);
-    let title = Label::new(Some(reason.title()));
-    title.set_widget_name("unavailable-title");
-    title.add_css_class("files-empty-title");
-    state.append(&title);
-    let detail = Label::new(Some(reason.detail()));
-    detail.add_css_class("files-error-text");
-    detail.set_wrap(true);
-    detail.set_justify(gtk4::Justification::Center);
-    state.append(&detail);
-    let actions = GtkBox::new(Orientation::Horizontal, 8);
-    actions.set_halign(Align::Center);
-    add_plain_button(shared, &actions, "重试", "unavailable-retry", |app| {
-        app.retry_current();
-    });
-    add_plain_button(
-        shared,
-        &actions,
-        "返回本地位置",
-        "unavailable-home",
-        |app| {
-            app.navigate_home();
-        },
-    );
-    state.append(&actions);
+    let (title_text, detail_text, tone, icon, retry, home) = match reason {
+        UnavailableReason::VolumeRemoved(_) => (
+            "工作卷已卸载",
+            "当前位置不可用",
+            "files-state-card-warning",
+            Some("dialog-warning-symbolic"),
+            false,
+            true,
+        ),
+        UnavailableReason::PermissionDenied(_) => (
+            "无法读取目录",
+            "没有访问权限",
+            "files-state-card-error",
+            Some("dialog-error-symbolic"),
+            false,
+            true,
+        ),
+        UnavailableReason::NetworkUnavailable(_) => (
+            "连接中断",
+            "旧选区已撤下",
+            "files-state-card-warning",
+            Some("dialog-warning-symbolic"),
+            true,
+            true,
+        ),
+        UnavailableReason::InvalidAddress(_) => (
+            "地址无效",
+            "请输入 smb:// 或 sftp:// 地址",
+            "files-state-card-error",
+            Some("dialog-error-symbolic"),
+            false,
+            true,
+        ),
+        UnavailableReason::NotADirectory(_) => (
+            "地址无效",
+            "该地址不是目录",
+            "files-state-card-error",
+            Some("dialog-error-symbolic"),
+            false,
+            true,
+        ),
+        UnavailableReason::ReadFailed(_) => (
+            "无法读取目录",
+            "请检查访问权限后重试",
+            "files-state-card-error",
+            Some("dialog-error-symbolic"),
+            true,
+            true,
+        ),
+    };
+    let (state, actions) = state_card("unavailable-state", title_text, detail_text, tone, icon);
+    if app.state.narrow {
+        state.set_orientation(Orientation::Vertical);
+        actions.set_halign(Align::End);
+    }
+    if let Some(title) = collect_widgets(&state, &|child| child.css_name() == "files-state-title")
+        .into_iter()
+        .next()
+    {
+        title.set_widget_name("unavailable-title");
+    }
+    if retry {
+        add_plain_button(shared, &actions, "重试", "unavailable-retry", |app| {
+            app.retry_current();
+        });
+    }
+    if home {
+        add_plain_button(
+            shared,
+            &actions,
+            "返回本地位置",
+            "unavailable-home",
+            |app| {
+                app.navigate_home();
+            },
+        );
+    }
+    let accessible_detail = reason.detail().to_string();
     state.update_property(&[
-        Property::Label(reason.title()),
-        Property::Description(reason.detail()),
+        Property::Label(title_text),
+        Property::Description(&accessible_detail),
     ]);
     center.append(&state);
     let _ = app;
@@ -1874,16 +2028,21 @@ fn build_network_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
     };
     let wrap = GtkBox::new(Orientation::Vertical, 8);
     wrap.set_widget_name("network-panel");
-    wrap.set_vexpand(true);
     wrap.set_hexpand(true);
-    let hint = Label::new(Some(
-        "输入 smb:// 或 sftp:// 地址访问已授权的目录。首版仅只读浏览，不挂载、不写入、不打开终端。",
-    ));
-    hint.add_css_class("files-secondary");
-    hint.set_wrap(true);
-    hint.set_xalign(0.0);
-    wrap.append(&hint);
-    let row = GtkBox::new(Orientation::Horizontal, 6);
+    wrap.set_margin_start(12);
+    wrap.set_margin_end(12);
+    wrap.set_margin_top(8);
+    let card = GtkBox::new(Orientation::Vertical, 6);
+    card.add_css_class("files-network-card");
+    let title = Label::new(Some("网络地址"));
+    title.add_css_class("files-state-title");
+    title.set_xalign(0.0);
+    card.append(&title);
+    let scope = Label::new(Some("只读浏览 · 仅访问已授权目录"));
+    scope.add_css_class("files-secondary");
+    scope.set_xalign(0.0);
+    scope.set_wrap(true);
+    card.append(&scope);
     let entry = GtkEntry::new();
     entry.set_widget_name("network-entry");
     entry.set_placeholder_text(Some("smb://nas/share 或 sftp://host/path"));
@@ -1900,7 +2059,7 @@ fn build_network_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
         };
         defer_render(&shared, move |app| app.visit_network_address(&text));
     });
-    row.append(&entry);
+    card.append(&entry);
     let submit = visual_button(
         "network-submit",
         "访问",
@@ -1909,6 +2068,8 @@ fn build_network_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
         0,
         &["files-surface-button"],
     );
+    submit.set_hexpand(true);
+    fill_visual(&submit);
     let weak = Rc::downgrade(shared);
     submit.connect_clicked(move |_| {
         let text = entry_for_submit.text().to_string();
@@ -1917,18 +2078,49 @@ fn build_network_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
         };
         defer_render(&shared, move |app| app.visit_network_address(&text));
     });
-    row.append(&submit);
-    add_plain_button(shared, &row, "返回本地位置", "network-back", |app| {
-        app.navigate_home();
-    });
-    wrap.append(&row);
+    card.append(&submit);
+    wrap.append(&card);
     if let Some(error) = &panel.error {
-        let label = Label::new(Some(error));
-        label.set_widget_name("network-error");
-        label.add_css_class("files-error-text");
-        label.set_wrap(true);
-        label.set_xalign(0.0);
-        wrap.append(&label);
+        let (title, detail) = error
+            .split_once('：')
+            .map(|(title, detail)| (title.to_string(), detail.to_string()))
+            .unwrap_or_else(|| ("地址无效".to_string(), error.clone()));
+        let retry = !title.contains("地址无效") && !title.contains("本地路径请从地址栏打开");
+        let (error_card, actions) = state_card(
+            "network-error",
+            &title,
+            &detail,
+            "files-state-card-error",
+            Some("dialog-error-symbolic"),
+        );
+        if app.state.narrow {
+            error_card.set_orientation(Orientation::Vertical);
+            actions.set_halign(Align::End);
+        }
+        if retry {
+            let address = panel.address.clone();
+            add_plain_button(shared, &actions, "重试", "network-retry", move |app| {
+                app.visit_network_address(&address);
+            });
+        }
+        add_plain_button(
+            shared,
+            &actions,
+            "返回本地位置",
+            "network-panel-home",
+            |app| {
+                app.navigate_home();
+            },
+        );
+        if let Some(detail_label) = collect_widgets(&error_card, &|child| {
+            child.css_name() == "files-state-detail"
+        })
+        .into_iter()
+        .next()
+        {
+            detail_label.set_widget_name("network-error");
+        }
+        wrap.append(&error_card);
     }
     center.append(&wrap);
     let _ = app;
@@ -1977,22 +2169,13 @@ fn build_trash_content(shared: &SharedApp, app: &mut App, center: &GtkBox) {
 
     let entries = app.state.trash_entries.clone();
     if entries.is_empty() {
-        let state = GtkBox::new(Orientation::Vertical, 8);
-        state.set_widget_name("trash-empty-state");
-        state.set_vexpand(true);
-        state.set_hexpand(true);
-        state.set_valign(Align::Center);
-        state.set_halign(Align::Center);
-        let title = Label::new(Some("回收站为空"));
-        title.add_css_class("files-empty-title");
-        state.append(&title);
-        let detail = Label::new(Some(
+        let (state, _) = state_card(
+            "trash-empty-state",
+            "回收站为空",
             "删除到回收站的项目会出现在这里；空白处右键可打开回收站菜单",
-        ));
-        detail.add_css_class("files-secondary");
-        detail.set_wrap(true);
-        detail.set_justify(gtk4::Justification::Center);
-        state.append(&detail);
+            "",
+            None,
+        );
         attach_blank_to(shared, &state, None);
         center.append(&state);
         return;
@@ -2101,8 +2284,37 @@ fn job_phase_label(job: &Job) -> String {
         JobPhase::AwaitingConflict => "等待冲突决定".to_string(),
         JobPhase::Running => "进行中".to_string(),
         JobPhase::Finished => "已完成".to_string(),
-        JobPhase::Cancelled => "已取消".to_string(),
+        JobPhase::Cancelled => "已停止".to_string(),
     }
+}
+
+fn job_item_state_label(state: &ItemState) -> String {
+    match state {
+        ItemState::Committed { .. } => "已提交".to_string(),
+        ItemState::Cancelled => "未提交 · 已取消".to_string(),
+        ItemState::Failed { reason } => format!("失败 · {reason}"),
+        ItemState::Skipped { reason } => format!("已跳过 · {reason}"),
+        other => other.label(),
+    }
+}
+
+fn short_path_label(app: &App, path: &std::path::Path) -> String {
+    if let Ok(relative) = path.strip_prefix(&app.state.home) {
+        let parts: Vec<String> = relative
+            .components()
+            .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
+            .collect();
+        if parts.is_empty() {
+            return "主目录".to_string();
+        }
+        return format!("~/{}", parts.join(" › "));
+    }
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
+        .collect();
+    let start = parts.len().saturating_sub(3);
+    parts[start..].join(" › ")
 }
 
 fn build_jobs_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
@@ -2113,26 +2325,21 @@ fn build_jobs_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
     scroller.set_min_content_height(80);
     scroller.set_max_content_height(220);
     scroller.set_vexpand(false);
-    let panel = GtkBox::new(Orientation::Vertical, 6);
+    let panel = GtkBox::new(Orientation::Vertical, 8);
     panel.set_widget_name("jobs-panel");
-    panel.add_css_class("files-surface");
-    panel.set_margin_top(4);
-    panel.set_margin_bottom(4);
-    panel.set_margin_start(4);
-    panel.set_margin_end(4);
-
-    let header = GtkBox::new(Orientation::Horizontal, 6);
-    let title = Label::new(Some("作业"));
-    title.add_css_class("files-pane-title");
-    title.set_hexpand(true);
-    title.set_xalign(0.0);
-    header.append(&title);
-    add_plain_button(shared, &header, "关闭", "jobs-close", |app| {
-        app.toggle_jobs();
-    });
-    panel.append(&header);
+    panel.add_css_class("files-jobs-panel");
 
     if jobs.is_empty() {
+        let header = GtkBox::new(Orientation::Horizontal, 6);
+        let title = Label::new(Some("文件作业"));
+        title.add_css_class("files-job-title");
+        title.set_hexpand(true);
+        title.set_xalign(0.0);
+        header.append(&title);
+        add_plain_button(shared, &header, "关闭", "jobs-close", |app| {
+            app.toggle_jobs();
+        });
+        panel.append(&header);
         let empty = Label::new(Some("暂无作业"));
         empty.add_css_class("files-secondary");
         empty.set_xalign(0.0);
@@ -2140,47 +2347,43 @@ fn build_jobs_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
     }
 
     for (index, job) in jobs.iter().enumerate() {
-        let card = GtkBox::new(Orientation::Vertical, 4);
+        let card = GtkBox::new(Orientation::Vertical, 6);
         card.set_widget_name(&format!("job-{index}"));
-        card.add_css_class("files-collection-row");
+        card.add_css_class("files-job-card");
         let head = GtkBox::new(Orientation::Horizontal, 6);
-        let label = Label::new(Some(&format!(
-            "作业 #{} · {} → {}",
-            job.id,
-            job.kind.label(),
-            job.target_dir.display()
-        )));
-        label.set_hexpand(true);
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        head.append(&label);
-        let phase = Label::new(Some(&job_phase_label(job)));
-        phase.add_css_class(if job.phase == JobPhase::Finished {
-            "files-success-text"
-        } else if job.phase == JobPhase::Cancelled || job.phase == JobPhase::Rejected {
-            "files-warning-text"
-        } else {
-            "files-secondary"
-        });
-        head.append(&phase);
+        let title = Label::new(Some(&format!("文件作业  /  {}", job_phase_label(job))));
+        title.set_widget_name(&format!("job-title-{index}"));
+        title.add_css_class("files-job-title");
+        title.set_hexpand(true);
+        title.set_xalign(0.0);
+        title.set_wrap(true);
+        head.append(&title);
+        if index == 0 {
+            add_plain_button(shared, &head, "关闭", "jobs-close", |app| {
+                app.toggle_jobs();
+            });
+        }
         card.append(&head);
+
+        let summary = Label::new(Some(&format!(
+            "{}到{}  ·  {} 项中 {} 项已提交",
+            job.kind.label(),
+            short_path_label(app, &job.target_dir),
+            job.items.len(),
+            job.committed_count()
+        )));
+        summary.set_widget_name(&format!("job-summary-{index}"));
+        summary.add_css_class("files-job-summary");
+        summary.set_xalign(0.0);
+        summary.set_wrap(true);
+        card.append(&summary);
 
         let progress = ProgressBar::new();
         progress.set_fraction(job_fraction(job));
-        progress.set_show_text(true);
-        progress.set_text(Some(&format!(
-            "{} · 已提交 {} / {}",
-            job.summary(),
-            job.committed_count(),
-            job.items.len()
-        )));
+        progress.set_show_text(false);
+        progress.set_valign(Align::Center);
+        progress.add_css_class("files-job-progress");
         card.append(&progress);
-        if job.is_partial() {
-            let partial = Label::new(Some("部分完成：已完成项目和失败项目分别列出"));
-            partial.add_css_class("files-warning-text");
-            partial.set_xalign(0.0);
-            card.append(&partial);
-        }
 
         for item in &job.items {
             let item_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -2190,29 +2393,22 @@ fn build_jobs_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
                 .and_then(|name| name.to_str())
                 .map(|name| name.to_string())
                 .unwrap_or_else(|| item.source.display().to_string());
-            let target_name = item
-                .committed_target
-                .as_ref()
-                .unwrap_or(&item.target)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.to_string())
-                .unwrap_or_else(|| item.target.display().to_string());
-            let pair = Label::new(Some(&format!("{source_name} → {target_name}")));
-            pair.set_hexpand(true);
-            pair.set_xalign(0.0);
-            pair.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-            item_row.append(&pair);
-            let state_label = Label::new(Some(&item.state.label()));
-            state_label.add_css_class(match &item.state {
-                ItemState::Committed { .. } => "files-success-text",
-                ItemState::Failed { .. } => "files-error-text",
-                ItemState::Skipped { .. } | ItemState::Cancelled => "files-warning-text",
-                _ => "files-secondary",
-            });
+            let name = Label::new(Some(&source_name));
+            name.add_css_class("files-job-item-name");
+            name.set_hexpand(true);
+            name.set_xalign(0.0);
+            name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            item_row.append(&name);
+            let state_label = Label::new(Some(&job_item_state_label(&item.state)));
+            state_label.add_css_class("files-job-item-state");
+            match &item.state {
+                ItemState::Committed { .. } => state_label.add_css_class("files-success-text"),
+                ItemState::Failed { .. } => state_label.add_css_class("files-error-text"),
+                _ => {}
+            }
             state_label.set_wrap(true);
             state_label.set_max_width_chars(32);
-            state_label.set_xalign(0.0);
+            state_label.set_xalign(1.0);
             item_row.append(&state_label);
             card.append(&item_row);
         }
@@ -2241,13 +2437,13 @@ fn build_jobs_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
         let cancel = visual_button(
             &format!("job-cancel-{index}"),
             "取消作业",
-            "取消作业",
-            Some("window-close-symbolic"),
+            "取消",
+            None,
             18,
             &["files-surface-button"],
         );
-        cancel.set_sensitive(is_active);
         if !is_active {
+            cancel.set_sensitive(false);
             cancel.set_tooltip_text(Some("作业未在进行"));
             cancel.update_property(&[Property::Description("作业未在进行")]);
         }
@@ -2259,18 +2455,32 @@ fn build_jobs_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
             defer_dynamic(&shared, move |app| app.cancel_job(index));
         });
         controls.append(&cancel);
+        if !is_active {
+            let reason = Label::new(Some("作业未在进行"));
+            reason.set_widget_name(&format!("reason:job-cancel-{index}"));
+            reason.add_css_class("files-secondary");
+            reason.set_focusable(false);
+            controls.append(&reason);
+        }
         let undo = visual_button(
             &format!("job-undo-{index}"),
             "撤销",
             "撤销",
-            Some("edit-undo-symbolic"),
+            None,
             18,
             &["files-surface-button"],
         );
-        undo.set_sensitive(job.committed_count() > 0 && !is_active);
-        if job.committed_count() == 0 {
-            undo.set_tooltip_text(Some("没有可撤销的已提交项目"));
-            undo.update_property(&[Property::Description("没有可撤销的已提交项目")]);
+        let undo_reason = if is_active {
+            Some("作业进行中，完成后可撤销")
+        } else if job.committed_count() == 0 {
+            Some("没有可撤销的已提交项目")
+        } else {
+            None
+        };
+        if let Some(reason) = undo_reason {
+            undo.set_sensitive(false);
+            undo.set_tooltip_text(Some(reason));
+            undo.update_property(&[Property::Description(reason)]);
         }
         let weak = Rc::downgrade(shared);
         undo.connect_clicked(move |_| {
@@ -2280,6 +2490,13 @@ fn build_jobs_panel(shared: &SharedApp, app: &mut App, center: &GtkBox) {
             defer_render(&shared, move |app| app.undo_job(index));
         });
         controls.append(&undo);
+        if let Some(reason) = undo_reason {
+            let label = Label::new(Some(reason));
+            label.set_widget_name(&format!("reason:job-undo-{index}"));
+            label.add_css_class("files-secondary");
+            label.set_focusable(false);
+            controls.append(&label);
+        }
         card.append(&controls);
         panel.append(&card);
     }
@@ -2484,52 +2701,68 @@ fn severity_icon(severity: MessageSeverity) -> &'static str {
     }
 }
 
-fn handoff_detail(operation: &crate::handoff::HandoffOperation) -> String {
-    let display = operation
+fn handoff_location_label(app: &App, operation: &crate::handoff::HandoffOperation) -> String {
+    let path = &operation.request.binding.path;
+    let name = operation
         .request
         .display_value
         .clone()
-        .unwrap_or_else(|| operation.request.binding.path.display().to_string());
-    let request_id = &operation.request.request_id.0;
+        .unwrap_or_else(|| path.display().to_string());
+    if let Some(volume) = &app.state.volume {
+        if path == &volume.mount_point {
+            return "工作卷".to_string();
+        }
+        if path.starts_with(&volume.mount_point) {
+            return format!("工作卷　›　{name}");
+        }
+    }
+    if path.starts_with(&app.state.home) && name != "主目录" {
+        return format!("主目录　›　{name}");
+    }
+    name
+}
+
+fn handoff_detail(app: &App, operation: &crate::handoff::HandoffOperation) -> String {
+    let display = handoff_location_label(app, operation);
     match &operation.stage {
-        HandoffStage::Pending { operation_id } => format!(
-            "正在请求为「{display}」打开终端（请求 {request_id}，操作 {}）。",
-            operation_id.as_deref().unwrap_or("待确认")
-        ),
-        HandoffStage::Dispatched { operation_id } => format!(
-            "派发已开始（操作 {}）。关闭提示不会终止终端，也不会重新派发。",
-            operation_id.as_deref().unwrap_or("未知")
-        ),
+        HandoffStage::Pending { .. } => display,
+        HandoffStage::Dispatched { .. } => "关闭提示不会关闭终端".to_string(),
         HandoffStage::Entered { display_path } => format!(
             "终端已确认进入目录：{}",
             display_path.as_deref().unwrap_or(&display)
         ),
-        HandoffStage::Cancelled => format!("「{display}」的请求在派发前已取消，没有创建新终端。"),
-        HandoffStage::Unknown => format!(
-            "未收到「{display}」的回执。结果不明，只查询原请求 {request_id}，不会再次派发。"
-        ),
+        HandoffStage::Cancelled => "派发前已取消".to_string(),
+        HandoffStage::Unknown => "正在核对本次打开操作".to_string(),
         HandoffStage::Failed(reason) => match reason {
-            FailureReason::DirectoryChanged => format!(
-                "{}：目录已变。请刷新或重新定位后，显式再选择打开终端。",
-                reason.label()
-            ),
-            FailureReason::VolumeUnmounted => {
-                format!("{}：卷已卸载。恢复卷并重新打开后再选择。", reason.label())
-            }
-            FailureReason::PermissionDenied => format!(
-                "{}：当前没有遍历权限。恢复访问并刷新后再选择。",
-                reason.label()
-            ),
-            FailureReason::LocationTypeUnsupported => {
-                format!("{}：仅支持本地目录，不会改用主目录。", reason.label())
-            }
-            FailureReason::CannotOpenInSession => {
-                format!("{}：未打开终端，也不会改用主目录。", reason.label())
-            }
-            FailureReason::TerminalLaunchFailed => {
-                format!("{}：终端未能启动，可查看原请求结果。", reason.label())
-            }
+            FailureReason::DirectoryChanged => "请刷新后重新选择目录。".to_string(),
+            FailureReason::VolumeUnmounted => "请恢复卷并重新打开".to_string(),
+            FailureReason::PermissionDenied => "无法访问该目录".to_string(),
+            FailureReason::LocationTypeUnsupported => "仅有临时文档访问权".to_string(),
+            FailureReason::CannotOpenInSession => "请检查当前会话".to_string(),
+            FailureReason::TerminalLaunchFailed => "请重新选择目录".to_string(),
         },
+    }
+}
+
+fn handoff_banner_class(stage: &HandoffStage) -> &'static str {
+    match stage {
+        HandoffStage::Entered { .. } => "files-banner-success",
+        HandoffStage::Unknown => "files-banner-warning",
+        HandoffStage::Failed(FailureReason::DirectoryChanged) => "files-banner-neutral",
+        HandoffStage::Failed(FailureReason::LocationTypeUnsupported) => "files-banner-warning",
+        HandoffStage::Failed(_) => "files-banner-error",
+        _ => "files-banner-neutral",
+    }
+}
+
+fn handoff_icon(stage: &HandoffStage) -> Option<&'static str> {
+    match stage {
+        HandoffStage::Pending { .. } | HandoffStage::Dispatched { .. } => {
+            Some("utilities-terminal-symbolic")
+        }
+        HandoffStage::Entered { .. } => Some("object-select-symbolic"),
+        HandoffStage::Unknown | HandoffStage::Failed(_) => Some("dialog-warning-symbolic"),
+        HandoffStage::Cancelled => None,
     }
 }
 
@@ -2541,86 +2774,137 @@ fn build_handoff_bar(shared: &SharedApp, app: &mut App) {
     let Some(operation) = app.state.handoff.active().cloned() else {
         return;
     };
-    let box_ = GtkBox::new(Orientation::Vertical, 4);
-    box_.set_widget_name("handoff-bar");
-    box_.add_css_class(match &operation.stage {
-        HandoffStage::Entered { .. } => "files-banner-success",
-        HandoffStage::Cancelled | HandoffStage::Unknown => "files-banner-warning",
-        HandoffStage::Failed(_) => "files-banner-error",
-        _ => "files-banner-info",
-    });
+    let card = GtkBox::new(Orientation::Vertical, 4);
+    card.set_widget_name("handoff-bar");
+    card.add_css_class(handoff_banner_class(&operation.stage));
+    card.add_css_class("files-handoff-card");
+    let top = GtkBox::new(Orientation::Horizontal, 8);
+    let icon_size = if matches!(operation.stage, HandoffStage::Pending { .. }) {
+        32
+    } else {
+        20
+    };
+    if let Some(icon_name) = handoff_icon(&operation.stage) {
+        let icon = Image::from_icon_name(icon_name);
+        icon.set_pixel_size(icon_size);
+        icon.set_valign(Align::Center);
+        icon.add_css_class("files-feedback-icon");
+        top.append(&icon);
+    }
     let title = Label::new(Some(&operation.stage.title()));
     title.set_widget_name("handoff-title");
-    title.add_css_class("files-pane-title");
+    title.add_css_class("files-handoff-title");
+    title.set_hexpand(true);
     title.set_xalign(0.0);
-    box_.append(&title);
-    let detail = Label::new(Some(&handoff_detail(&operation)));
-    detail.set_wrap(true);
-    detail.set_xalign(0.0);
-    box_.append(&detail);
+    top.append(&title);
     let actions = FlowBox::new();
     actions.set_selection_mode(SelectionMode::None);
     actions.set_homogeneous(false);
-    actions.set_max_children_per_line(4);
-    if operation.stage.can_cancel() {
-        add_visual_button(
-            shared,
-            &actions,
-            "focus:action:handoff.cancel",
-            "取消",
-            "取消",
-            Some("window-close-symbolic"),
-            18,
-            ButtonState::enabled(),
-            &["files-surface-button"],
-            |app| app.handoff_cancel(),
-        );
-    }
-    let allow_refresh = match &operation.stage {
-        HandoffStage::Pending { .. } | HandoffStage::Dispatched { .. } | HandoffStage::Unknown => {
-            true
+    actions.set_max_children_per_line(3);
+    actions.set_valign(Align::Center);
+    actions.set_halign(Align::End);
+    match &operation.stage {
+        HandoffStage::Pending { .. } => {
+            add_visual_button(
+                shared,
+                &actions,
+                "focus:action:handoff.cancel",
+                "取消",
+                "取消",
+                None,
+                0,
+                ButtonState::enabled(),
+                &["files-surface-button"],
+                |app| app.handoff_cancel(),
+            );
         }
-        HandoffStage::Failed(reason) => matches!(
-            reason,
-            FailureReason::DirectoryChanged
-                | FailureReason::VolumeUnmounted
-                | FailureReason::PermissionDenied
-        ),
-        _ => false,
-    };
-    if allow_refresh {
-        add_visual_button(
-            shared,
-            &actions,
-            "focus:action:handoff.refresh",
-            "查看结果",
-            "查看结果",
-            Some("view-refresh-symbolic"),
-            18,
-            ButtonState::enabled(),
-            &["files-surface-button"],
-            |app| app.handoff_refresh(),
-        );
+        HandoffStage::Unknown => {
+            add_visual_button(
+                shared,
+                &actions,
+                "focus:action:handoff.refresh",
+                "查看结果",
+                "查看结果",
+                None,
+                0,
+                ButtonState::enabled(),
+                &["files-surface-button"],
+                |app| app.handoff_refresh(),
+            );
+        }
+        HandoffStage::Failed(FailureReason::DirectoryChanged | FailureReason::VolumeUnmounted) => {
+            add_visual_button(
+                shared,
+                &actions,
+                "handoff-refresh-list",
+                "刷新当前列表",
+                "刷新当前列表",
+                None,
+                0,
+                ButtonState::enabled(),
+                &["files-surface-button"],
+                |app| app.handoff_refresh_list(),
+            );
+        }
+        HandoffStage::Failed(FailureReason::LocationTypeUnsupported) => {
+            add_visual_button(
+                shared,
+                &actions,
+                "focus:action:handoff.home",
+                "返回本地位置",
+                "返回本地位置",
+                None,
+                0,
+                ButtonState::enabled(),
+                &["files-surface-button"],
+                |app| app.navigate_home(),
+            );
+        }
+        _ => {
+            add_visual_button(
+                shared,
+                &actions,
+                "focus:action:handoff.dismiss",
+                "关闭",
+                "关闭",
+                None,
+                0,
+                ButtonState::enabled(),
+                &["files-surface-button"],
+                |app| app.handoff_dismiss(),
+            );
+        }
     }
-    add_visual_button(
-        shared,
-        &actions,
-        "focus:action:handoff.dismiss",
-        "关闭",
-        "关闭",
-        Some("window-close-symbolic"),
-        18,
-        ButtonState::enabled(),
-        &["files-surface-button"],
-        |app| app.handoff_dismiss(),
-    );
-    box_.append(&actions);
-    bar.append(&box_);
+    top.append(&actions);
+    card.append(&top);
+
+    if matches!(
+        operation.stage,
+        HandoffStage::Failed(FailureReason::LocationTypeUnsupported)
+    ) {
+        let target = Label::new(Some(&format!(
+            "{} · 网络位置 · 只读浏览",
+            handoff_location_label(app, &operation)
+        )));
+        target.add_css_class("files-handoff-target");
+        target.set_wrap(true);
+        target.set_xalign(0.0);
+        card.append(&target);
+    }
+    let detail = Label::new(Some(&handoff_detail(app, &operation)));
+    detail.set_widget_name("handoff-detail");
+    detail.add_css_class("files-handoff-detail");
+    detail.set_wrap(true);
+    detail.set_xalign(0.0);
+    card.append(&detail);
+    bar.append(&card);
 }
 
 fn build_status_bar(_shared: &SharedApp, app: &mut App) {
     let bar = app.ui.status_bar.clone();
     let browse = &app.state.browse;
+    let narrow = app.state.narrow;
+    bar.set_visible(!narrow);
     let status_text = if app.state.mode == crate::ui::Mode::Trash {
         format!("回收站 · {} 项", app.state.trash_entries.len())
     } else {
@@ -2636,18 +2920,34 @@ fn build_status_bar(_shared: &SharedApp, app: &mut App) {
                     Location::Network(network) => {
                         format!("只读浏览 · {} · 共 {} 项", network.uri.raw, count)
                     }
-                    _ => format!("共 {count} 项"),
+                    _ => format!("{count} 个项目"),
                 }
             }
         }
     };
+    let left = GtkBox::new(Orientation::Horizontal, 6);
+    left.set_hexpand(true);
+    left.set_valign(Align::Center);
     let status = Label::new(Some(&status_text));
     status.set_widget_name("status-text");
-    status.set_hexpand(true);
     status.set_xalign(0.0);
     status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    bar.append(&status);
-    if !app.state.narrow
+    left.append(&status);
+    let selection = if app.state.mode == crate::ui::Mode::Trash {
+        app.state.trash_selected.len()
+    } else {
+        app.state.browse.selection().len()
+    };
+    let separator = Label::new(Some("/"));
+    separator.add_css_class("files-secondary");
+    left.append(&separator);
+    let selected = Label::new(Some(&format!("已选中 {selection} 项")));
+    selected.set_widget_name("selection-status");
+    selected.add_css_class("files-selected-count");
+    selected.update_property(&[Property::Label(&format!("已选中 {selection} 项"))]);
+    left.append(&selected);
+    bar.append(&left);
+    if !narrow
         && app.state.mode != crate::ui::Mode::Trash
         && app.state.network_panel.is_none()
         && matches!(browse.location(), Location::Local(_))
@@ -2662,25 +2962,6 @@ fn build_status_bar(_shared: &SharedApp, app: &mut App) {
         volume.set_widget_name("volume-usage");
         volume.add_css_class("files-secondary");
         bar.append(&volume);
-    }
-    let selection = if app.state.mode == crate::ui::Mode::Trash {
-        app.state.trash_selected.len()
-    } else {
-        app.state.browse.selection().len()
-    };
-    let selected = Label::new(Some(&format!("已选 {selection} 项")));
-    selected.set_widget_name("selection-status");
-    selected.add_css_class("files-selected-count");
-    selected.update_property(&[Property::Label(&format!("已选 {selection} 项"))]);
-    bar.append(&selected);
-    if !app.state.narrow
-        && app.state.mode == crate::ui::Mode::Browse
-        && app.state.network_panel.is_none()
-        && app.state.editing_address.is_none()
-    {
-        let hint = Label::new(Some("Ctrl+L 编辑地址"));
-        hint.add_css_class("files-secondary");
-        bar.append(&hint);
     }
 }
 
@@ -2804,6 +3085,15 @@ fn build_context_menu(shared: &SharedApp, app: &mut App) {
             content.append(&separator);
         }
         for item in group {
+            let disabled_reason = if item.enabled {
+                None
+            } else {
+                item.reason.as_deref()
+            };
+            let visual_label = match disabled_reason {
+                Some(reason) => format!("{}（{}）", item.label, reason),
+                None => item.label.clone(),
+            };
             let button = visual_button(
                 &format!(
                     "menu-item-{}",
@@ -2827,7 +3117,7 @@ fn build_context_menu(shared: &SharedApp, app: &mut App) {
                     }
                 ),
                 &item.label,
-                &item.label,
+                &visual_label,
                 Some(menu_action_icon(item.action)),
                 18,
                 &["files-menu-item"],
@@ -2850,15 +3140,6 @@ fn build_context_menu(shared: &SharedApp, app: &mut App) {
             });
             content.append(&button);
             buttons.push(button);
-            if !item.enabled {
-                if let Some(reason) = &item.reason {
-                    let label = Label::new(Some(reason));
-                    label.add_css_class("files-secondary");
-                    label.set_xalign(0.0);
-                    label.set_wrap(true);
-                    content.append(&label);
-                }
-            }
         }
     }
     attach_popover_keys(shared, &content, buttons);
@@ -2891,6 +3172,27 @@ fn build_context_menu(shared: &SharedApp, app: &mut App) {
         }
     });
     popover.popup();
+    let popover_for_position = popover.clone();
+    let parent_for_position = app.ui.center.clone();
+    let anchor = menu
+        .trigger_focus
+        .as_deref()
+        .and_then(|name| find_widget_by_name(&app.window, name));
+    glib::idle_add_local_once(move || {
+        let rect = anchor
+            .as_ref()
+            .and_then(|widget| widget.compute_bounds(&parent_for_position))
+            .map(|bounds| {
+                gdk::Rectangle::new(
+                    bounds.x().round() as i32,
+                    bounds.y().round() as i32,
+                    bounds.width().max(1.0).round() as i32,
+                    bounds.height().max(1.0).round() as i32,
+                )
+            })
+            .unwrap_or_else(|| gdk::Rectangle::new(24, 24, 1, 1));
+        popover_for_position.set_pointing_to(Some(&rect));
+    });
     let popover_for_focus = popover.clone();
     glib::idle_add_local_once(move || {
         if let Some(widget) = first_sensitive_menu_button(&popover_for_focus) {
@@ -3171,23 +3473,31 @@ fn build_more_paths_popover(shared: &SharedApp, app: &mut App) {
 fn dialog_spec(app: &App) -> Option<(String, String)> {
     match &app.state.prompt {
         Some(PromptState::Conflict { .. }) => {
-            Some(("conflict".to_string(), "处理同名冲突".to_string()))
+            Some(("conflict".to_string(), "复制时遇到同名文件".to_string()))
         }
-        Some(PromptState::EmptyTrash { .. }) => {
-            Some(("empty-trash".to_string(), "清空回收站".to_string()))
-        }
+        Some(PromptState::EmptyTrash { entries, .. }) => Some((
+            "empty-trash".to_string(),
+            format!("清空这 {} 项？", entries.len()),
+        )),
         Some(PromptState::NewFolder { .. }) => {
             Some(("new-folder".to_string(), "新建文件夹".to_string()))
         }
         Some(PromptState::Rename { .. }) => Some(("rename".to_string(), "重命名".to_string())),
-        Some(PromptState::OpenWith { .. }) => {
-            Some(("open-with".to_string(), "打开方式".to_string()))
+        Some(PromptState::OpenWith { path }) => {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            Some(("open-with".to_string(), format!("打开方式 · {name}")))
         }
-        None => app
-            .state
-            .drop_menu
-            .as_ref()
-            .map(|_| ("drop".to_string(), "拖放到此处".to_string())),
+        None => app.state.drop_menu.as_ref().map(|drop| {
+            let target = drop
+                .target_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "目标位置".to_string());
+            ("drop".to_string(), format!("拖放 · 目标为{target}"))
+        }),
     }
 }
 
@@ -3210,7 +3520,9 @@ fn build_dialog(shared: &SharedApp, app: &mut App) {
             window.set_modal(true);
             window.set_transient_for(Some(&app.window));
             window.set_destroy_with_parent(true);
-            window.set_default_width(480);
+            window.set_decorated(false);
+            window.set_resizable(false);
+            window.set_default_width(if app.state.narrow { 336 } else { 480 });
             window.set_widget_name(DIALOG_WINDOW);
             window.add_css_class("files-dialog-window");
             let keys = EventControllerKey::new();
@@ -3286,45 +3598,47 @@ fn build_conflict_dialog(shared: &SharedApp, app: &mut App, content: &GtkBox) ->
         return "dialog-cancel".to_string();
     };
     let job = app.state.jobs.get(job_index).cloned();
-    let body = Label::new(Some(
-        "源目录与目标目录存在同名项。请明确选择处理方式；默认不会覆盖已有目标。",
-    ));
-    body.set_wrap(true);
-    body.set_xalign(0.0);
-    content.append(&body);
     if let Some(job) = &job {
-        let conflicts: Vec<usize> = job.conflicts();
-        let scroller = ScrolledWindow::new();
-        scroller.set_policy(PolicyType::Never, PolicyType::Automatic);
-        scroller.set_max_content_height(160);
-        scroller.set_min_content_height(60);
-        let list = GtkBox::new(Orientation::Vertical, 4);
-        for index in conflicts {
-            if let Some(item) = job.items.get(index) {
-                let source = Label::new(Some(&format!(
-                    "源：{}",
-                    item.source
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .unwrap_or_else(|| item.source.display().to_string())
-                )));
-                source.set_xalign(0.0);
-                let target = Label::new(Some(&format!("目标：{}", item.target.display())));
-                target.set_xalign(0.0);
-                target.add_css_class("files-secondary");
-                list.append(&source);
-                list.append(&target);
-            }
+        let list = GtkBox::new(Orientation::Vertical, 8);
+        for index in job.conflicts() {
+            let Some(item) = job.items.get(index) else {
+                continue;
+            };
+            let pair = GtkBox::new(Orientation::Vertical, 2);
+            let source = Label::new(Some(&format!(
+                "来源　{}",
+                short_path_label(app, &item.source)
+            )));
+            source.add_css_class("files-conflict-path");
+            source.set_wrap(true);
+            source.set_xalign(0.0);
+            let target = Label::new(Some(&format!(
+                "目标　{}",
+                short_path_label(app, &item.target)
+            )));
+            target.add_css_class("files-conflict-path");
+            target.set_wrap(true);
+            target.set_xalign(0.0);
+            pair.append(&source);
+            pair.append(&target);
+            list.append(&pair);
         }
-        scroller.set_child(Some(&list));
-        content.append(&scroller);
+        content.append(&list);
     }
-    let warning = Label::new(Some("替换目标会覆盖已有同名项，已覆盖字节不可恢复。"));
-    warning.add_css_class("files-warning-text");
+    let warning = Label::new(Some("选择覆盖会替换已有文件，原内容无法撤销。"));
+    warning.add_css_class("files-secondary");
     warning.set_wrap(true);
     warning.set_xalign(0.0);
     content.append(&warning);
     let actions = GtkBox::new(Orientation::Horizontal, 6);
+    actions.add_css_class("files-dialog-actions");
+    actions.set_halign(Align::End);
+    add_plain_button(shared, &actions, "取消", "conflict-cancel", |app| {
+        app.resolve_conflict(ConflictChoice::Cancel);
+    });
+    add_plain_button(shared, &actions, "跳过", "conflict-skip", |app| {
+        app.resolve_conflict(ConflictChoice::Skip);
+    });
     add_plain_button(
         shared,
         &actions,
@@ -3334,34 +3648,34 @@ fn build_conflict_dialog(shared: &SharedApp, app: &mut App, content: &GtkBox) ->
             app.resolve_conflict(ConflictChoice::KeepBoth);
         },
     );
-    add_plain_button(shared, &actions, "跳过", "conflict-skip", |app| {
-        app.resolve_conflict(ConflictChoice::Skip);
-    });
-    add_plain_button(shared, &actions, "替换目标", "conflict-replace", |app| {
+    add_plain_button(shared, &actions, "覆盖", "conflict-replace", |app| {
         app.resolve_conflict(ConflictChoice::Replace);
-    });
-    add_plain_button(shared, &actions, "取消", "conflict-cancel", |app| {
-        app.resolve_conflict(ConflictChoice::Cancel);
     });
     content.append(&actions);
     "conflict-cancel".to_string()
 }
 
-fn build_empty_trash_dialog(shared: &SharedApp, app: &mut App, content: &GtkBox) -> String {
-    let count = app.state.trash_entries.len();
-    let body = Label::new(Some(&format!(
-        "将永久删除当前回收站中的 {count} 项，无法撤销。取消将保留全部项目。"
-    )));
+fn build_empty_trash_dialog(shared: &SharedApp, _app: &mut App, content: &GtkBox) -> String {
+    let body = Label::new(Some("永久删除后无法恢复"));
+    body.add_css_class("files-secondary");
     body.set_wrap(true);
     body.set_xalign(0.0);
     content.append(&body);
     let actions = GtkBox::new(Orientation::Horizontal, 6);
+    actions.add_css_class("files-dialog-actions");
+    actions.set_halign(Align::End);
     add_plain_button(shared, &actions, "取消", "dialog-cancel", |app| {
         app.cancel_prompt_or_drop();
     });
-    add_plain_button(shared, &actions, "确认清空", "dialog-confirm", |app| {
-        app.confirm_empty_trash();
-    });
+    add_plain_button(
+        shared,
+        &actions,
+        "清空回收站",
+        "dialog-confirm",
+        |app| {
+            app.confirm_empty_trash();
+        },
+    );
     content.append(&actions);
     "dialog-cancel".to_string()
 }
@@ -3392,34 +3706,49 @@ fn build_name_dialog(
     } else {
         "新名称"
     })]);
-    if let Some(error) = &error {
-        let label = Label::new(Some(error));
-        label.set_widget_name("dialog-error");
-        label.add_css_class("files-error-text");
-        label.set_wrap(true);
-        label.set_xalign(0.0);
-        content.append(&label);
-    }
     content.append(&entry);
-    if creating {
-        let hint = Label::new(Some("名称不能为空或包含 /；同名项会被提示且不会覆盖。"));
-        hint.add_css_class("files-secondary");
-        hint.set_wrap(true);
-        hint.set_xalign(0.0);
-        content.append(&hint);
+    if let Some(error) = &error {
+        let (error_title, error_detail) = name_error_copy(error);
+        let card = GtkBox::new(Orientation::Horizontal, 10);
+        card.add_css_class("files-dialog-error");
+        let icon = Image::from_icon_name("dialog-error-symbolic");
+        icon.set_pixel_size(20);
+        icon.set_valign(Align::Start);
+        icon.add_css_class("files-state-icon");
+        card.append(&icon);
+        let text = GtkBox::new(Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let title = Label::new(Some(&error_title));
+        title.set_widget_name("dialog-error");
+        title.add_css_class("files-error-title");
+        title.set_xalign(0.0);
+        text.append(&title);
+        let detail = Label::new(Some(&error_detail));
+        detail.set_wrap(true);
+        detail.set_xalign(0.0);
+        text.append(&detail);
+        card.append(&text);
+        content.append(&card);
     }
     let actions = GtkBox::new(Orientation::Horizontal, 6);
+    actions.add_css_class("files-dialog-actions");
+    actions.set_halign(Align::End);
     add_plain_button(shared, &actions, "取消", "dialog-cancel", |app| {
         app.cancel_prompt_or_drop();
     });
-    let confirm_label = if creating { "创建" } else { "重命名" };
+    let confirm_label = if creating { "创建" } else { "确认" };
+    let confirm_classes: &[&str] = if creating {
+        &["files-primary-button"]
+    } else {
+        &["files-surface-button"]
+    };
     let confirm = visual_button(
         "dialog-confirm",
         confirm_label,
         confirm_label,
         None,
         0,
-        &["files-surface-button"],
+        confirm_classes,
     );
     let entry_for_confirm = entry.clone();
     let weak = Rc::downgrade(shared);
@@ -3452,29 +3781,68 @@ fn build_name_dialog(
     "dialog-entry".to_string()
 }
 
+fn name_error_copy(error: &str) -> (String, String) {
+    if error.starts_with("同名项已存在") {
+        return ("该名称已存在".to_string(), "请输入其他名称".to_string());
+    }
+    if error == "请输入有效的文件夹名称" || error == "请输入有效的名称" {
+        return ("名称无效".to_string(), "名称不能为空或包含 /".to_string());
+    }
+    if let Some(detail) = error.strip_prefix("无法新建文件夹：") {
+        return ("无法新建文件夹".to_string(), detail.to_string());
+    }
+    if let Some(detail) = error.strip_prefix("无法重命名：") {
+        return ("无法重命名".to_string(), detail.to_string());
+    }
+    match error {
+        "目标目录已失效或不可写" => (
+            "无法创建文件夹".to_string(),
+            "目标目录已失效或不可写".to_string(),
+        ),
+        "对象已变化，未重命名" => (
+            "对象已变化".to_string(),
+            "请确认项目仍然存在后重试".to_string(),
+        ),
+        "没有修改所在目录的权限" => (
+            "无法修改名称".to_string(),
+            "没有修改所在目录的权限".to_string(),
+        ),
+        other => ("无法保存名称".to_string(), other.to_string()),
+    }
+}
+
 fn build_open_with_dialog(shared: &SharedApp, app: &mut App, content: &GtkBox) -> String {
     let apps: Vec<gtk4::gio::AppInfo> = app.state.open_with_apps.clone();
     if apps.is_empty() {
         let empty = Label::new(Some("此文件类型没有已安装的桌面应用"));
+        empty.add_css_class("files-secondary");
         empty.set_wrap(true);
         empty.set_xalign(0.0);
         content.append(&empty);
     }
+    let list = GtkBox::new(Orientation::Vertical, 6);
+    list.set_hexpand(true);
     let mut first_name = None;
     for (index, app_info) in apps.iter().enumerate() {
         let name = app_info.name().to_string();
         let button = add_plain_button(
             shared,
-            content,
+            &list,
             &name,
             &format!("open-with-{index}"),
             move |app| app.launch_open_with_app(index),
         );
+        fill_visual(&button);
         if first_name.is_none() {
             first_name = Some(button.widget_name().to_string());
         }
     }
+    if !apps.is_empty() {
+        content.append(&list);
+    }
     let actions = GtkBox::new(Orientation::Horizontal, 6);
+    actions.add_css_class("files-dialog-actions");
+    actions.set_halign(Align::End);
     add_plain_button(shared, &actions, "取消", "dialog-cancel", |app| {
         app.cancel_prompt_or_drop();
     });
@@ -3486,26 +3854,73 @@ fn build_drop_dialog(shared: &SharedApp, app: &mut App, content: &GtkBox) -> Str
     let Some(drop) = app.state.drop_menu.clone() else {
         return "dialog-cancel".to_string();
     };
-    let target = Label::new(Some(&format!("目标目录：{}", drop.model.target_display)));
-    target.set_wrap(true);
-    target.set_xalign(0.0);
-    content.append(&target);
-    let body = Label::new(Some("请选择要提交的文件作业。取消或关闭不会提交任何作业。"));
-    body.add_css_class("files-secondary");
-    body.set_wrap(true);
-    body.set_xalign(0.0);
-    content.append(&body);
+    let target_name = drop
+        .target_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| drop.model.target_display.clone());
+    let summary = GtkBox::new(
+        if app.state.narrow {
+            Orientation::Vertical
+        } else {
+            Orientation::Horizontal
+        },
+        12,
+    );
+    summary.add_css_class("files-drop-summary");
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    let title = Label::new(Some(&format!("选中 {} 项", drop.sources.len())));
+    title.add_css_class("files-drop-title");
+    title.set_xalign(0.0);
+    text.append(&title);
+    let detail = Label::new(Some(&format!("目标：{target_name}")));
+    detail.add_css_class("files-secondary");
+    detail.set_xalign(0.0);
+    text.append(&detail);
+    summary.append(&text);
     let actions = GtkBox::new(Orientation::Horizontal, 6);
-    for state in &drop.model.options {
-        let name = match state.option {
+    if app.state.narrow {
+        actions.set_halign(Align::End);
+    }
+    actions.set_valign(Align::Center);
+    let cancel = visual_button(
+        "drop-cancel",
+        "取消",
+        "取消",
+        None,
+        0,
+        &["files-surface-button"],
+    );
+    let weak = Rc::downgrade(shared);
+    cancel.connect_clicked(move |_| {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        defer_render(&shared, move |app| {
+            app.choose_drop_option(DropOption::Cancel)
+        });
+    });
+    actions.append(&cancel);
+    let mut disabled = Vec::new();
+    for option in [DropOption::CopyHere, DropOption::MoveHere] {
+        let name = match option {
             DropOption::MoveHere => "drop-move",
             DropOption::CopyHere => "drop-copy",
             DropOption::Cancel => "drop-cancel",
         };
+        let Some(state) = drop
+            .model
+            .options
+            .iter()
+            .find(|state| state.option == option)
+        else {
+            continue;
+        };
         let button = visual_button(
             name,
-            state.option.label(),
-            state.option.label(),
+            option.label(),
+            option.label(),
             None,
             0,
             &["files-surface-button"],
@@ -3514,6 +3929,9 @@ fn build_drop_dialog(shared: &SharedApp, app: &mut App, content: &GtkBox) -> Str
         if let Some(reason) = &state.reason {
             button.set_tooltip_text(Some(reason));
             button.update_property(&[Property::Description(reason)]);
+            if !state.enabled {
+                disabled.push((option, reason.clone()));
+            }
         }
         let option = state.option;
         let weak = Rc::downgrade(shared);
@@ -3524,16 +3942,36 @@ fn build_drop_dialog(shared: &SharedApp, app: &mut App, content: &GtkBox) -> Str
             defer_render(&shared, move |app| app.choose_drop_option(option));
         });
         actions.append(&button);
-        if !state.enabled {
-            if let Some(reason) = &state.reason {
-                let label = Label::new(Some(reason));
-                label.add_css_class("files-secondary");
-                label.set_wrap(true);
-                content.append(&label);
-            }
-        }
     }
-    content.append(&actions);
+    summary.append(&actions);
+    content.append(&summary);
+    for (option, reason) in disabled {
+        let card = GtkBox::new(Orientation::Horizontal, 10);
+        card.add_css_class("files-state-card");
+        card.add_css_class("files-state-card-warning");
+        let icon = Image::from_icon_name("dialog-warning-symbolic");
+        icon.set_pixel_size(20);
+        icon.set_valign(Align::Start);
+        icon.add_css_class("files-state-icon");
+        card.append(&icon);
+        let text = GtkBox::new(Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let title = Label::new(Some(match option {
+            DropOption::MoveHere => "无法移动",
+            DropOption::CopyHere => "无法复制",
+            DropOption::Cancel => "无法取消",
+        }));
+        title.add_css_class("files-state-title");
+        title.set_xalign(0.0);
+        text.append(&title);
+        let detail = Label::new(Some(&reason));
+        detail.add_css_class("files-state-detail");
+        detail.set_wrap(true);
+        detail.set_xalign(0.0);
+        text.append(&detail);
+        card.append(&text);
+        content.append(&card);
+    }
     "drop-cancel".to_string()
 }
 
@@ -3803,6 +4241,100 @@ fn demo_conflict_job(app: &mut App, fixture: &DemoFixture) {
     );
 }
 
+const PRIMARY_BUTTON_FIXTURE_LABEL: &str = "应用测试值";
+const PRIMARY_BUTTON_FIXTURE_ICON: &str = "object-select-symbolic";
+const PRIMARY_BUTTON_FIXTURE_REASON: &str = "测试夹具已锁定";
+
+struct PrimaryButtonFixture {
+    window: Window,
+    actions: GtkBox,
+    button: GtkButton,
+    activations: Rc<std::cell::Cell<u32>>,
+    count_label: Label,
+    locked: std::cell::Cell<bool>,
+}
+
+impl PrimaryButtonFixture {
+    fn new(disabled: bool) -> Self {
+        let window = Window::new();
+        window.set_title(Some("禁用主要按钮夹具"));
+        window.set_decorated(false);
+        window.set_resizable(false);
+        window.set_default_width(360);
+        window.set_default_height(320);
+        window.add_css_class("files-dialog-window");
+        let body = GtkBox::new(Orientation::Vertical, 10);
+        body.add_css_class("files-dialog-body");
+        body.set_accessible_role(gtk4::AccessibleRole::Dialog);
+        let heading = Label::new(Some("禁用主要按钮夹具"));
+        heading.add_css_class("files-dialog-title");
+        heading.set_xalign(0.0);
+        body.append(&heading);
+        let detail = Label::new(Some("隔离测试宿主 · 不访问文件系统"));
+        detail.add_css_class("files-secondary");
+        detail.set_xalign(0.0);
+        body.append(&detail);
+        let count_label = Label::new(Some("激活次数：0"));
+        count_label.set_widget_name("fixture-activation-count");
+        count_label.add_css_class("files-secondary");
+        count_label.set_xalign(0.0);
+        body.append(&count_label);
+        let actions = GtkBox::new(Orientation::Horizontal, 8);
+        actions.add_css_class("files-dialog-actions");
+        actions.set_halign(Align::End);
+        let button = visual_button(
+            "fixture-apply",
+            PRIMARY_BUTTON_FIXTURE_LABEL,
+            PRIMARY_BUTTON_FIXTURE_LABEL,
+            Some(PRIMARY_BUTTON_FIXTURE_ICON),
+            18,
+            &["files-primary-button"],
+        );
+        let activations = Rc::new(std::cell::Cell::new(0));
+        let counter = Rc::clone(&activations);
+        let label_for_count = count_label.clone();
+        button.connect_clicked(move |button| {
+            if !button.is_sensitive() {
+                return;
+            }
+            let next = counter.get() + 1;
+            counter.set(next);
+            label_for_count.set_text(&format!("激活次数：{next}"));
+        });
+        actions.append(&button);
+        body.append(&actions);
+        window.set_child(Some(&body));
+        let fixture = Self {
+            window,
+            actions,
+            button,
+            activations,
+            count_label,
+            locked: std::cell::Cell::new(false),
+        };
+        if disabled {
+            fixture.lock();
+        }
+        fixture
+    }
+
+    fn lock(&self) {
+        if self.locked.replace(true) {
+            return;
+        }
+        self.button.set_sensitive(false);
+        self.button
+            .set_tooltip_text(Some(PRIMARY_BUTTON_FIXTURE_REASON));
+        self.button
+            .update_property(&[Property::Description(PRIMARY_BUTTON_FIXTURE_REASON)]);
+        add_button_reason(
+            &self.actions,
+            "fixture-apply",
+            PRIMARY_BUTTON_FIXTURE_REASON,
+        );
+    }
+}
+
 pub fn apply_demo(app: &mut App, name: &str) {
     let fixture = make_demo_fixture(name);
     configure_fixture_app(app, &fixture, "demo");
@@ -3876,7 +4408,15 @@ pub fn apply_demo(app: &mut App, name: &str) {
                 },
                 &RealJobFs,
             );
-            run_job(&mut job, &RealJobFs, &CancelToken::new(), &mut |_| {});
+            // Keep the job in flight so a presentation change cannot quietly
+            // replace a running snapshot with a finished one.
+            job.phase = JobPhase::Running;
+            for item in &mut job.items {
+                item.state = ItemState::InProgress {
+                    done: 1,
+                    total: Some(3),
+                };
+            }
             app.state.jobs.push(job);
             app.state.next_job_id = 2;
             app.state.show_jobs = true;
@@ -3956,6 +4496,14 @@ pub fn apply_demo(app: &mut App, name: &str) {
             app.visit_network_address("smb://nas/share");
             select_fixture_entries(app, &["readme.txt"]);
         }
+        "network-panel" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            app.state.network.register(Box::new(network_provider()));
+            app.open_network_panel();
+        }
         "network-error" => {
             app.navigate(
                 Location::Local(LocalLocation::new(fixture.workspace.clone())),
@@ -4016,6 +4564,92 @@ pub fn apply_demo(app: &mut App, name: &str) {
             app.request_open_terminal(&location);
             app.handoff_refresh();
         }
+        "handoff-directory-changed" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            let session = ScriptedSession::new();
+            session.push_dispatch(DispatchReceipt::Failed(FailureReason::DirectoryChanged));
+            app.state.handoff_session = Box::new(session);
+            let location = Location::Local(LocalLocation::new(fixture.workspace.clone()));
+            app.request_open_terminal(&location);
+        }
+        "handoff-volume-unmounted" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            let session = ScriptedSession::new();
+            session.push_dispatch(DispatchReceipt::Failed(FailureReason::VolumeUnmounted));
+            app.state.handoff_session = Box::new(session);
+            let location = Location::Local(LocalLocation::new(fixture.workspace.clone()));
+            app.request_open_terminal(&location);
+        }
+        "context-menu" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            app.set_view_mode(ViewMode::List);
+            select_fixture_entries(app, &["周报初稿.txt"]);
+            if let Some(id) = entry_id_by_name(app, "周报初稿.txt") {
+                app.open_item_menu(id, true);
+            }
+        }
+        "drop" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            select_fixture_entries(app, &["周报初稿.txt", "周报终稿.txt"]);
+            app.begin_drop(
+                vec![
+                    fixture.workspace.join("周报初稿.txt"),
+                    fixture.workspace.join("周报终稿.txt"),
+                ],
+                fixture.workspace.join("归档"),
+            );
+        }
+        "address-edit" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            app.start_edit_address();
+        }
+        "new-folder-error" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            app.request_new_folder_in(fixture.workspace.clone());
+            if let Some(PromptState::NewFolder { name, error, .. }) = &mut app.state.prompt {
+                *name = "周报初稿.txt".to_string();
+                *error = Some("同名项已存在，未覆盖".to_string());
+            }
+            app.focus_after_render = Some("dialog-entry".to_string());
+        }
+        "empty-trash" => {
+            let volume = LocalFs::volume_instance(&fixture.workspace).unwrap();
+            for name in ["旧草稿.txt", "待整理资料.txt"] {
+                let path = fixture.workspace.join(name);
+                fs::write(&path, name).unwrap();
+                app.state.trash.move_to_trash(&path, &volume).unwrap();
+            }
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            app.enter_trash();
+            if let Some(scope) = app.state.trash_scope.clone() {
+                app.state.prompt = Some(PromptState::EmptyTrash {
+                    scope_dir: scope.trash_dir,
+                    entries: app.state.trash_entries.clone(),
+                });
+                app.focus_after_render = Some("dialog-cancel".to_string());
+            }
+        }
         "bookmark-save-fail" => {
             app.navigate(
                 Location::Local(LocalLocation::new(fixture.workspace.clone())),
@@ -4039,6 +4673,44 @@ pub fn apply_demo(app: &mut App, name: &str) {
                 "demo",
             );
             app.apply_preferences(Preferences::default().with_view(ViewMode::Grid));
+        }
+        "presentation-fixture" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            app.set_view_mode(ViewMode::List);
+            select_fixture_entries(app, &["周报初稿.txt"]);
+            if let Some(id) = entry_id_by_name(app, "周报初稿.txt") {
+                app.open_item_menu(id, false);
+            }
+            let mut job = preflight(
+                1,
+                JobRequest {
+                    kind: JobKind::Copy,
+                    sources: vec![fixture.job_src.join("report.txt")],
+                    target_dir: fixture.job_dst.clone(),
+                },
+                &RealJobFs,
+            );
+            job.phase = JobPhase::Running;
+            for item in &mut job.items {
+                item.state = ItemState::InProgress {
+                    done: 1,
+                    total: Some(3),
+                };
+            }
+            app.state.jobs.push(job);
+            app.state.next_job_id = 2;
+            app.state.show_jobs = true;
+        }
+        "primary-button-enabled" | "primary-button-disabled" => {
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            let fixture = PrimaryButtonFixture::new(name == "primary-button-disabled");
+            app.fixture_window = Some(fixture.window);
         }
         _ => {
             app.navigate(
@@ -4076,6 +4748,54 @@ fn property_value(app: &App, label: &str) -> Option<String> {
             .find(|row| row.label == label)
             .map(|row| row.value.text()),
         Err(_) => None,
+    }
+}
+
+/// State that a live presentation change must preserve in place. Comparing
+/// the full selection, menu model, job snapshots and focused widget catches
+/// changes that only keep a count or focus id intact.
+#[derive(PartialEq, Eq)]
+struct ActiveJobSnapshot {
+    job_index: usize,
+    cancelled: bool,
+    cancel_identity: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct PresentationSnapshot {
+    selection: crate::selection::Selection,
+    focused_widget: Option<String>,
+    menu: Option<crate::ui::ContextMenuState>,
+    jobs: Vec<Job>,
+    active_jobs: Vec<ActiveJobSnapshot>,
+    show_jobs: bool,
+    next_job_id: u64,
+    location: Location,
+}
+
+impl PresentationSnapshot {
+    fn capture(shared: &SharedApp) -> Self {
+        let app = shared.borrow();
+        Self {
+            selection: app.state.browse.selection().clone(),
+            focused_widget: focused_widget_name(&app.window),
+            menu: app.state.context_menu.clone(),
+            jobs: app.state.jobs.clone(),
+            active_jobs: app
+                .state
+                .active_jobs
+                .runs()
+                .iter()
+                .map(|run| ActiveJobSnapshot {
+                    job_index: run.job_index,
+                    cancelled: run.cancel.is_cancelled(),
+                    cancel_identity: run.cancel.identity(),
+                })
+                .collect(),
+            show_jobs: app.state.show_jobs,
+            next_job_id: app.state.next_job_id,
+            location: app.state.browse.location().clone(),
+        }
     }
 }
 
@@ -4725,6 +5445,32 @@ pub fn interactive_self_check(shared: &SharedApp) -> Vec<String> {
                 errors.push(format!($($message)*));
             }
         };
+    }
+    {
+        // Missing GTK properties must read as absent instead of panicking on
+        // versions that predate them, and existing enum properties must be
+        // decoded through the enum accessor rather than as plain integers.
+        let settings = gtk4::Settings::default().expect("default GTK settings");
+        check!(
+            crate::ui::gtk_bool_property(&settings, "luwe-files-nonexistent-bool").is_none(),
+            "a missing boolean GTK setting property should read as absent"
+        );
+        check!(
+            crate::ui::gtk_string_property(&settings, "luwe-files-nonexistent-string").is_none(),
+            "a missing string GTK setting property should read as absent"
+        );
+        check!(
+            crate::ui::gtk_enum_property(&settings, "luwe-files-nonexistent-enum").is_none(),
+            "a missing enum GTK setting property should read as absent"
+        );
+        check!(
+            crate::ui::gtk_color_scheme_property(&settings).is_some(),
+            "the GTK interface color scheme enum property should be readable when present"
+        );
+        check!(
+            crate::ui::gtk_contrast_property(&settings).is_some(),
+            "the GTK interface contrast enum property should be readable when present"
+        );
     }
     let is_root = unsafe { libc::getuid() == 0 };
     let fixture = make_demo_fixture("ui-check");
@@ -5863,10 +6609,10 @@ pub fn interactive_self_check(shared: &SharedApp) -> Vec<String> {
         );
         {
             let app = shared.borrow();
-            let popover = app
-                .auxiliary_popover
-                .as_ref()
-                .expect("sort popover should be open");
+            let Some(popover) = app.auxiliary_popover.as_ref() else {
+                errors.push("sort popover closed during synthetic input. Run the interaction checks with GDK_BACKEND=x11 xvfb-run -a luwe-files --self-check".into());
+                return errors;
+            };
             let current = find_widget_by_name(popover, "focus:option:name-asc")
                 .expect("current sort option should be rendered");
             let next = find_widget_by_name(popover, "focus:option:name-desc")
@@ -6446,6 +7192,7 @@ pub fn interactive_self_check(shared: &SharedApp) -> Vec<String> {
             for (index, crumb) in crumbs.iter().enumerate() {
                 let width = crumb.allocated_width();
                 let height = crumb.allocated_height();
+                println!("hit-area {context} breadcrumb-{index} {width}x{height}");
                 check!(
                     width >= 48 && height >= 48,
                     "{context} breadcrumb {index} hit area should be at least 48x48, got {width}x{height}"
@@ -6464,6 +7211,7 @@ pub fn interactive_self_check(shared: &SharedApp) -> Vec<String> {
                     Some(widget) => {
                         let width = widget.allocated_width();
                         let height = widget.allocated_height();
+                        println!("hit-area {context} {name} {width}x{height}");
                         check!(
                             width >= 48 && height >= 48,
                             "{context} {name} hit area should be at least 48x48, got {width}x{height}"
@@ -6483,6 +7231,7 @@ pub fn interactive_self_check(shared: &SharedApp) -> Vec<String> {
             for (index, control) in controls.iter().enumerate() {
                 let width = control.allocated_width();
                 let height = control.allocated_height();
+                println!("hit-area {context} titlebar-{index} {width}x{height}");
                 check!(
                     width >= 48 && height >= 48,
                     "{context} titlebar control {index} hit area should be at least 48x48, got {width}x{height}"
@@ -6498,12 +7247,1709 @@ pub fn interactive_self_check(shared: &SharedApp) -> Vec<String> {
     }
 
     {
+        // Narrow layout "打开方式" availability, target isolation and the live
+        // presentation fallback round trip flagged by review.
+        {
+            let mut app = shared.borrow_mut();
+            app.state.narrow = true;
+            app.state.show_sidebar = false;
+            app.state.show_properties = false;
+            app.state.mode = crate::ui::Mode::Browse;
+            app.state.show_jobs = false;
+            app.state.jobs.clear();
+            app.state.clipboard = None;
+            app.close_menu();
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            if let Some(file) = entry_id_by_name(&app, "月报.pdf") {
+                app.select_single(file);
+            }
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        {
+            let app = shared.borrow();
+            let single_file = entry_id_by_name(&app, "月报.pdf").expect("fixture report pdf");
+            let button = find_widget_by_name(
+                &app.window,
+                &format!("row-open-with:{}", collection::entry_key(&single_file)),
+            );
+            check!(
+                button.is_some(),
+                "a single selected local file should offer open-with in the narrow row"
+            );
+            if let Some(button) = &button {
+                check!(
+                    button.has_css_class("files-row-action"),
+                    "narrow open-with button should carry the row action class"
+                );
+                check!(
+                    button.has_css_class("files-visual-button")
+                        && button.has_css_class("files-surface-button"),
+                    "narrow open-with button should use the shared button classes"
+                );
+                check!(
+                    accessible_property_matches(
+                        button,
+                        gtk4::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+                        "打开方式"
+                    ),
+                    "narrow open-with button should expose its label to accessibility"
+                );
+            }
+            let open_buttons = collect_widgets(&app.window, &|widget| {
+                widget.widget_name().starts_with("row-open-with:")
+            });
+            check!(
+                open_buttons.len() == 1,
+                "narrow layout should render exactly one open-with button for a single selection, got {}",
+                open_buttons.len()
+            );
+        }
+        {
+            let app = shared.borrow();
+            let single_file = entry_id_by_name(&app, "月报.pdf").expect("fixture report pdf");
+            let row = find_widget_by_name(
+                &app.window,
+                &format!("row:{}", collection::entry_key(&single_file)),
+            )
+            .expect("narrow row");
+            let button = find_widget_by_name(
+                &row,
+                &format!("row-open-with:{}", collection::entry_key(&single_file)),
+            )
+            .expect("narrow open-with button");
+            let refresh =
+                find_widget_by_name(&app.window, "action.refresh").expect("refresh action");
+            let rect = button
+                .compute_bounds(&row)
+                .expect("open-with button bounds inside its row");
+            let center_x = rect.x() as f64 + rect.width() as f64 / 2.0;
+            let center_y = rect.y() as f64 + rect.height() as f64 / 2.0;
+            let button_below_name = rect.y() > 0.0;
+            check!(
+                button_below_name,
+                "narrow open-with button should sit below the row name for the geometry check"
+            );
+            check!(
+                collection::point_in_widget(&row, &button, center_x, center_y),
+                "row click guard should treat the open-with button center as inside the action button"
+            );
+            check!(
+                !collection::point_in_widget(&row, &button, center_x, 1.0),
+                "row click guard should treat a click on the row name area as a row click"
+            );
+            drop(app);
+            button.grab_focus();
+            drain_main_loop(4);
+            check!(
+                collection::focus_is_row_action(shared),
+                "focus on the row action button should be recognized by the keyboard guard"
+            );
+            refresh.grab_focus();
+            drain_main_loop(4);
+            check!(
+                !collection::focus_is_row_action(shared),
+                "focus on a toolbar action should not trigger the row action guard"
+            );
+        }
+        // The open-with action is only rendered for a single selected local
+        // file, old rows must be released on re-render, and pointer and
+        // keyboard paths must each act on that exact file without changing
+        // the selection.
+        {
+            let (report, other) = {
+                let app = shared.borrow();
+                (
+                    entry_id_by_name(&app, "月报.pdf").expect("fixture report pdf"),
+                    entry_id_by_name(&app, "月报摘要.txt").expect("fixture report summary"),
+                )
+            };
+            let report_key = collection::entry_key(&report);
+            let other_key = collection::entry_key(&other);
+            let report_path = {
+                let app = shared.borrow();
+                app.state
+                    .browse
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.id == report)
+                    .map(|entry| entry.path.clone())
+                    .expect("report entry path")
+            };
+
+            {
+                let mut app = shared.borrow_mut();
+                app.toggle_select(other.clone());
+            }
+            render_all(shared);
+            wait_for_layout(shared);
+            drain_main_loop(4);
+            {
+                let app = shared.borrow();
+                let open_buttons = collect_widgets(&app.window, &|widget| {
+                    widget.widget_name().starts_with("row-open-with:")
+                });
+                check!(
+                    open_buttons.is_empty(),
+                    "a multi-selection narrow list must not offer open-with, found {} buttons",
+                    open_buttons.len()
+                );
+                let other_row = find_widget_by_name(&app.window, &format!("row:{other_key}"))
+                    .expect("other narrow row");
+                check!(
+                    find_widget_by_name(&other_row, &format!("row-open-with:{other_key}"))
+                        .is_none(),
+                    "an unselected narrow row must not offer open-with"
+                );
+            }
+
+            {
+                let mut app = shared.borrow_mut();
+                app.select_single(report.clone());
+                app.state.prompt = None;
+                app.state.message = None;
+            }
+            render_all(shared);
+            wait_for_layout(shared);
+            drain_main_loop(4);
+
+            // Re-rendering must drop the previous row and its action button;
+            // a strong reference from a controller closure keeps them alive
+            // on every redraw.
+            {
+                let (weak_row, weak_button) = {
+                    let app = shared.borrow();
+                    let row = find_widget_by_name(&app.window, &format!("row:{report_key}"))
+                        .expect("report narrow row before release check");
+                    let button = find_widget_by_name(&row, &format!("row-open-with:{report_key}"))
+                        .expect("open-with button before release check");
+                    (row.downgrade(), button.downgrade())
+                };
+                render_all(shared);
+                wait_for_layout(shared);
+                drain_main_loop(12);
+                check!(
+                    weak_row.upgrade().is_none(),
+                    "re-rendering must release the previous narrow row widget"
+                );
+                check!(
+                    weak_button.upgrade().is_none(),
+                    "re-rendering must release the previous narrow row action button"
+                );
+            }
+
+            let report_selected_alone = |shared: &SharedApp| {
+                let app = shared.borrow();
+                let selection = app.state.browse.selection();
+                selection.len() == 1
+                    && selection.contains(&report)
+                    && selection.focus() == Some(&report)
+            };
+
+            // Pointer path: a press on the row over the action button is
+            // ignored by the row click handler, while a press on the row
+            // name still selects that row. Activating the button opens the
+            // chooser (or reports missing handlers) for the selected file.
+            {
+                let (row, button, root, row_gesture, blank_gesture) = {
+                    let app = shared.borrow();
+                    let row = find_widget_by_name(&app.window, &format!("row:{report_key}"))
+                        .expect("report narrow row for pointer check");
+                    let button = find_widget_by_name(&row, &format!("row-open-with:{report_key}"))
+                        .expect("open-with button for pointer check");
+                    let root = find_widget_by_name(&app.window, "collection-view")
+                        .expect("collection view for pointer check");
+                    let row_gesture =
+                        find_gesture_click(&row, 1).expect("row primary click gesture");
+                    let blank_gesture = find_gesture_click(&root, 0).expect("blank click gesture");
+                    (row, button, root, row_gesture, blank_gesture)
+                };
+                button.grab_focus();
+                drain_main_loop(4);
+                check!(
+                    focused_widget_name(&shared.borrow().window).as_deref()
+                        == Some(format!("row-open-with:{report_key}").as_str()),
+                    "the narrow open-with button should take keyboard focus"
+                );
+                let row_rect = button
+                    .compute_bounds(&row)
+                    .expect("open-with button bounds inside its row");
+                let row_x = row_rect.x() as f64 + row_rect.width() as f64 / 2.0;
+                let row_y = row_rect.y() as f64 + row_rect.height() as f64 / 2.0;
+                row_gesture.emit_by_name::<()>("pressed", &[&1i32, &row_x, &row_y]);
+                drain_main_loop(10);
+                check!(
+                    report_selected_alone(shared),
+                    "a row press on the open-with button must not change the selection"
+                );
+                check!(
+                    focused_widget_name(&shared.borrow().window).as_deref()
+                        == Some(format!("row-open-with:{report_key}").as_str()),
+                    "a row press on the open-with button must leave focus on the button"
+                );
+                let root_rect = button
+                    .compute_bounds(&root)
+                    .expect("open-with button bounds inside the collection");
+                blank_gesture.emit_by_name::<()>(
+                    "pressed",
+                    &[
+                        &1i32,
+                        &(root_rect.x() as f64 + root_rect.width() as f64 / 2.0),
+                        &(root_rect.y() as f64 + root_rect.height() as f64 / 2.0),
+                    ],
+                );
+                drain_main_loop(10);
+                check!(
+                    report_selected_alone(shared),
+                    "a blank-area press over the row action must not clear the selection"
+                );
+                drop((row, button, root, row_gesture, blank_gesture));
+
+                let (other_row, other_gesture) = {
+                    let app = shared.borrow();
+                    let row = find_widget_by_name(&app.window, &format!("row:{other_key}"))
+                        .expect("other row for row click check");
+                    let gesture =
+                        find_gesture_click(&row, 1).expect("other row primary click gesture");
+                    (row, gesture)
+                };
+                other_gesture.emit_by_name::<()>("pressed", &[&1i32, &8.0f64, &8.0f64]);
+                drain_main_loop(12);
+                wait_for_layout(shared);
+                {
+                    let app = shared.borrow();
+                    let selection = app.state.browse.selection();
+                    check!(
+                        selection.len() == 1
+                            && selection.contains(&other)
+                            && selection.focus() == Some(&other),
+                        "a row press on the row name must still select that row"
+                    );
+                }
+                drop((other_row, other_gesture));
+            }
+
+            {
+                let mut app = shared.borrow_mut();
+                app.select_single(report.clone());
+                app.state.prompt = None;
+                app.state.message = None;
+            }
+            render_all(shared);
+            wait_for_layout(shared);
+            drain_main_loop(4);
+            let pointer_button = {
+                let app = shared.borrow();
+                let row = find_widget_by_name(&app.window, &format!("row:{report_key}"))
+                    .expect("report row after pointer selection");
+                find_widget_by_name(&row, &format!("row-open-with:{report_key}"))
+                    .expect("open-with button after pointer selection")
+            };
+            pointer_button.emit_by_name::<()>("clicked", &[]);
+            check!(
+                pump_main_loop_until(shared, 1500, |app| {
+                    matches!(
+                        &app.state.prompt,
+                        Some(PromptState::OpenWith { path }) if path == &report_path
+                    ) || app
+                        .state
+                        .message
+                        .as_ref()
+                        .is_some_and(|message| message.title == "没有可用的打开方式")
+                }),
+                "activating the narrow open-with button should open the chooser or explain missing apps for the selected file"
+            );
+            check!(
+                report_selected_alone(shared),
+                "activating open-with must not change the single-file selection"
+            );
+            {
+                let mut app = shared.borrow_mut();
+                app.state.prompt = None;
+                app.state.message = None;
+            }
+            drop(pointer_button);
+
+            // Keyboard path: the collection capture controller must let
+            // Space/Return reach a focused row action, and the activation
+            // must land on the same file without touching the selection.
+            render_all(shared);
+            wait_for_layout(shared);
+            drain_main_loop(4);
+            let (key_button, key_controller) = {
+                let app = shared.borrow();
+                let row = find_widget_by_name(&app.window, &format!("row:{report_key}"))
+                    .expect("report row for keyboard activation");
+                let button = find_widget_by_name(&row, &format!("row-open-with:{report_key}"))
+                    .expect("open-with button for keyboard activation");
+                let root = find_widget_by_name(&app.window, "collection-view")
+                    .expect("collection view for keyboard activation");
+                let controller = find_key_controller(&root).expect("collection key controller");
+                (button, controller)
+            };
+            key_button.grab_focus();
+            drain_main_loop(4);
+            let space = gdk::Key::space.into_glib();
+            let enter = gdk::Key::Return.into_glib();
+            let space_handled: bool = key_controller
+                .emit_by_name("key-pressed", &[&space, &0u32, &gdk::ModifierType::empty()]);
+            check!(
+                !space_handled,
+                "space on a focused row action must pass through the collection key guard"
+            );
+            let enter_handled: bool = key_controller
+                .emit_by_name("key-pressed", &[&enter, &0u32, &gdk::ModifierType::empty()]);
+            check!(
+                !enter_handled,
+                "return on a focused row action must pass through the collection key guard"
+            );
+            key_button.emit_by_name::<()>("clicked", &[]);
+            check!(
+                pump_main_loop_until(shared, 1500, |app| {
+                    matches!(
+                        &app.state.prompt,
+                        Some(PromptState::OpenWith { path }) if path == &report_path
+                    ) || app
+                        .state
+                        .message
+                        .as_ref()
+                        .is_some_and(|message| message.title == "没有可用的打开方式")
+                }),
+                "keyboard activation of the narrow open-with button should target the selected file or explain missing apps"
+            );
+            check!(
+                report_selected_alone(shared),
+                "keyboard activation of open-with must not change the single-file selection"
+            );
+            {
+                let mut app = shared.borrow_mut();
+                app.state.prompt = None;
+                app.state.message = None;
+            }
+            drop(key_button);
+            drop(key_controller);
+
+            render_all(shared);
+            wait_for_layout(shared);
+            drain_main_loop(4);
+            let (refresh, key_controller) = {
+                let app = shared.borrow();
+                let refresh = find_widget_by_name(&app.window, "action.refresh")
+                    .expect("refresh action for key guard check");
+                let root = find_widget_by_name(&app.window, "collection-view")
+                    .expect("collection view for key guard check");
+                let controller = find_key_controller(&root).expect("collection key controller");
+                (refresh, controller)
+            };
+            refresh.grab_focus();
+            drain_main_loop(4);
+            check!(
+                !collection::focus_is_row_action(shared),
+                "focus on the toolbar refresh action should not be treated as a row action"
+            );
+            let space_handled: bool = key_controller
+                .emit_by_name("key-pressed", &[&space, &0u32, &gdk::ModifierType::empty()]);
+            check!(
+                space_handled,
+                "space outside a row action should stay in the collection keyboard contract"
+            );
+            drain_main_loop(12);
+            wait_for_layout(shared);
+            {
+                let mut app = shared.borrow_mut();
+                app.select_single(report.clone());
+            }
+            render_all(shared);
+            wait_for_layout(shared);
+        }
+        {
+            let mut app = shared.borrow_mut();
+            let target = entry_id_by_name(&app, "月报.pdf").expect("fixture report pdf");
+            let path = app
+                .state
+                .browse
+                .entries()
+                .iter()
+                .find(|entry| entry.id == target)
+                .map(|entry| entry.path.clone())
+                .expect("target entry path");
+            app.state.prompt = None;
+            app.state.message = None;
+            app.open_with_apps_for_entry_id(&target);
+            let opened_correct_target = matches!(
+                &app.state.prompt,
+                Some(PromptState::OpenWith { path: open }) if open == &path
+            );
+            let explained_missing_apps = app
+                .state
+                .message
+                .as_ref()
+                .is_some_and(|message| message.title == "没有可用的打开方式");
+            check!(
+                opened_correct_target || explained_missing_apps,
+                "open-with on the exact single selection should target that file or explain missing apps"
+            );
+            app.state.prompt = None;
+            app.state.message = None;
+            if let Some(other) = entry_id_by_name(&app, "月报摘要.txt") {
+                app.toggle_select(other);
+            }
+            app.open_with_apps_for_entry_id(&target);
+            check!(
+                app.state.prompt.is_none() && app.state.message.is_none(),
+                "open-with must not act when the target is no longer the only selection"
+            );
+            if let Some(other) = entry_id_by_name(&app, "月报摘要.txt") {
+                app.toggle_select(other);
+            }
+            app.select_single(target);
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        let job_dir = fixture.root.join("presentation-job-target");
+        fs::create_dir_all(&job_dir).unwrap();
+        let job = preflight(
+            1,
+            JobRequest {
+                kind: JobKind::Copy,
+                sources: vec![fixture.job_src.join("report.txt")],
+                target_dir: job_dir.clone(),
+            },
+            &RealJobFs,
+        );
+        check!(
+            job.phase == JobPhase::Running,
+            "the presentation round trip fixture should preflight into a running job"
+        );
+        let (job_sender, job_receiver) = std::sync::mpsc::channel();
+        let job_cancel = CancelToken::new();
+        let job_cancel_identity = job_cancel.identity();
+        {
+            let mut app = shared.borrow_mut();
+            app.state.narrow = false;
+            app.state.show_sidebar = false;
+            app.state.show_properties = false;
+            app.state.mode = crate::ui::Mode::Browse;
+            app.navigate(
+                Location::Local(LocalLocation::new(fixture.workspace.clone())),
+                true,
+            );
+            if let Some(file) = entry_id_by_name(&app, "月报.pdf") {
+                app.select_single(file);
+            }
+            if let Some(file) = entry_id_by_name(&app, "月报.pdf") {
+                app.open_item_menu(file, false);
+            }
+            app.state.jobs.push(job.clone());
+            app.state.next_job_id = 2;
+            app.state.show_jobs = true;
+            app.state.active_jobs.push(ActiveJobRun {
+                job_index: 0,
+                cancel: job_cancel.clone(),
+                receiver: job_receiver,
+            });
+            drop(app);
+        }
+        // The in-flight state must arrive through the live worker channel:
+        // a presentation change has to preserve that receiver, not just a
+        // hand-written `JobPhase::Running` snapshot in the job table.
+        let mut progress = job.clone();
+        for item in &mut progress.items {
+            item.state = ItemState::InProgress {
+                done: 1,
+                total: Some(3),
+            };
+        }
+        job_sender
+            .send(progress.clone())
+            .expect("presentation fixture job receiver should be live");
+        {
+            let mut app = shared.borrow_mut();
+            check!(
+                app.poll_active_jobs(),
+                "the first worker progress snapshot should update the job table"
+            );
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        let baseline = PresentationSnapshot::capture(shared);
+        check!(
+            baseline.menu.is_some(),
+            "the presentation round trip should start with an open item menu"
+        );
+        check!(
+            baseline.jobs.len() == 1 && baseline.jobs[0].phase == JobPhase::Running,
+            "the presentation round trip should start with an in-flight job"
+        );
+        check!(
+            baseline.active_jobs.len() == 1
+                && baseline.active_jobs[0].job_index == 0
+                && !baseline.active_jobs[0].cancelled
+                && baseline.active_jobs[0].cancel_identity == job_cancel_identity,
+            "the presentation round trip should start with the live worker registered and uncancelled"
+        );
+        check!(
+            baseline.focused_widget.as_deref() == Some("menu-item-open"),
+            "the open item menu should own focus before the presentation round trip"
+        );
+        check!(
+            baseline.selection.len() == 1,
+            "the presentation round trip should start with one selected file"
+        );
+        let baseline_revision = shared.borrow().presentation_revision;
+        let available = PresentationPreferences {
+            titlebar: SurfaceCapabilities::available(),
+            popup: SurfaceCapabilities::available(),
+            shadow: Capability::Available,
+            outer_rounding: Capability::Available,
+            ..PresentationPreferences::default()
+        };
+        let titlebar_blur_unavailable = PresentationPreferences {
+            titlebar: SurfaceCapabilities {
+                blur: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..available
+        };
+        let popup_blur_unavailable = PresentationPreferences {
+            popup: SurfaceCapabilities {
+                blur: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..available
+        };
+        let titlebar_contrast_unavailable = PresentationPreferences {
+            titlebar: SurfaceCapabilities {
+                material_contrast: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..available
+        };
+        let popup_contrast_unavailable = PresentationPreferences {
+            popup: SurfaceCapabilities {
+                material_contrast: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..available
+        };
+        let titlebar_blur_unknown = PresentationPreferences {
+            titlebar: SurfaceCapabilities {
+                blur: Capability::Unknown,
+                ..SurfaceCapabilities::available()
+            },
+            ..available
+        };
+        let popup_blur_unknown = PresentationPreferences {
+            popup: SurfaceCapabilities {
+                blur: Capability::Unknown,
+                ..SurfaceCapabilities::available()
+            },
+            ..available
+        };
+        let cycles = [
+            (
+                "all capabilities available",
+                available,
+                [false, false, false, false, false, false, true, true],
+            ),
+            (
+                "all capabilities unknown",
+                PresentationPreferences::default(),
+                [false, false, false, false, false, false, false, false],
+            ),
+            (
+                "dark with unknown capabilities",
+                PresentationPreferences {
+                    theme: ThemePreference::Dark,
+                    ..PresentationPreferences::default()
+                },
+                [true, false, false, false, false, false, false, false],
+            ),
+            (
+                "dark plus high contrast",
+                PresentationPreferences {
+                    theme: ThemePreference::Dark,
+                    high_contrast: true,
+                    ..available
+                },
+                [false, true, true, true, true, false, false, false],
+            ),
+            (
+                "reduced transparency",
+                PresentationPreferences {
+                    reduced_transparency: true,
+                    ..available
+                },
+                [false, false, true, true, true, false, false, false],
+            ),
+            (
+                "no compositing",
+                PresentationPreferences {
+                    no_compositing: true,
+                    ..available
+                },
+                [false, false, true, true, true, false, false, false],
+            ),
+            (
+                "only titlebar blur unavailable",
+                titlebar_blur_unavailable,
+                [false, false, true, false, false, false, false, true],
+            ),
+            (
+                "only popup blur unavailable",
+                popup_blur_unavailable,
+                [false, false, false, true, false, false, true, false],
+            ),
+            (
+                "only titlebar material contrast unavailable",
+                titlebar_contrast_unavailable,
+                [false, false, true, false, false, false, false, true],
+            ),
+            (
+                "only popup material contrast unavailable",
+                popup_contrast_unavailable,
+                [false, false, false, true, false, false, true, false],
+            ),
+            (
+                "only blur unavailable",
+                PresentationPreferences {
+                    titlebar: SurfaceCapabilities {
+                        blur: Capability::Unavailable,
+                        ..SurfaceCapabilities::available()
+                    },
+                    popup: SurfaceCapabilities {
+                        blur: Capability::Unavailable,
+                        ..SurfaceCapabilities::available()
+                    },
+                    ..available
+                },
+                [false, false, true, true, false, false, false, false],
+            ),
+            (
+                "only shadow unavailable",
+                PresentationPreferences {
+                    shadow: Capability::Unavailable,
+                    ..available
+                },
+                [false, false, false, false, true, false, true, true],
+            ),
+            (
+                "only outer rounding unavailable",
+                PresentationPreferences {
+                    outer_rounding: Capability::Unavailable,
+                    ..available
+                },
+                [false, false, false, false, false, true, true, true],
+            ),
+            (
+                "only material contrast unavailable",
+                PresentationPreferences {
+                    titlebar: SurfaceCapabilities {
+                        material_contrast: Capability::Unavailable,
+                        ..SurfaceCapabilities::available()
+                    },
+                    popup: SurfaceCapabilities {
+                        material_contrast: Capability::Unavailable,
+                        ..SurfaceCapabilities::available()
+                    },
+                    ..available
+                },
+                [false, false, true, true, false, false, false, false],
+            ),
+            (
+                "titlebar blur unknown",
+                titlebar_blur_unknown,
+                [false, false, false, false, false, false, false, true],
+            ),
+            (
+                "popup blur unknown",
+                popup_blur_unknown,
+                [false, false, false, false, false, false, true, false],
+            ),
+        ];
+        for (
+            name,
+            presentation,
+            [dark, hc, titlebar_opaque, popup_opaque, no_shadow, square, titlebar_material, popup_material],
+        ) in cycles
+        {
+            {
+                let mut app = shared.borrow_mut();
+                app.set_presentation(presentation);
+            }
+            drain_main_loop(6);
+            wait_for_layout(shared);
+            {
+                let app = shared.borrow();
+                let resolved = presentation.resolve();
+                check!(
+                    app.window.has_css_class("files-theme-dark") == dark
+                        && app.window.has_css_class("files-theme-hc") == hc
+                        && app.window.has_css_class("files-opaque") == titlebar_opaque
+                        && app.window.has_css_class("files-no-shadow") == no_shadow
+                        && app.window.has_css_class("files-square-frame") == square
+                        && app.window.has_css_class("files-material") == titlebar_material,
+                    "{name}: window presentation classes must match the resolved preference"
+                );
+                check!(
+                    resolved.titlebar_opaque == titlebar_opaque
+                        && resolved.popup_opaque == popup_opaque
+                        && resolved.no_shadow == no_shadow
+                        && resolved.outer_square == square
+                        && resolved.titlebar_material == titlebar_material
+                        && resolved.popup_material == popup_material,
+                    "{name}: resolved presentation must match the expected capability decision"
+                );
+                let root = &app.ui.root;
+                check!(
+                    root.has_css_class("files-opaque") == resolved.titlebar_opaque
+                        && root.has_css_class("files-no-shadow") == resolved.no_shadow
+                        && root.has_css_class("files-square-frame") == resolved.outer_square
+                        && root.has_css_class("files-material") == resolved.titlebar_material,
+                    "{name}: inner root must follow the resolved presentation fallbacks"
+                );
+                if let Some(popover) = &app.context_popover {
+                    check!(
+                        popover.has_css_class("files-theme-dark") == dark
+                            && popover.has_css_class("files-theme-hc") == hc
+                            && popover.has_css_class("files-opaque") == popup_opaque
+                            && popover.has_css_class("files-no-shadow") == no_shadow
+                            && popover.has_css_class("files-square-frame") == square
+                            && popover.has_css_class("files-material") == popup_material,
+                        "{name}: popup presentation classes must follow the popup surface decision"
+                    );
+                } else {
+                    check!(
+                        false,
+                        "{name}: the open item menu popover must remain present"
+                    );
+                }
+                check!(
+                    app.presentation_revision > baseline_revision,
+                    "{name}: presentation revision should advance"
+                );
+                for view in app
+                    .bar_views
+                    .iter()
+                    .chain(app.body_views.iter())
+                    .chain(app.dialog_views.iter())
+                {
+                    check!(
+                        view.model_revision() == app.presentation_revision,
+                        "{name}: bound SDK controls should follow the presentation revision"
+                    );
+                }
+                let switch_root = app
+                    .bar_views
+                    .iter()
+                    .find_map(|view| match view.model() {
+                        sdk::ControlModel::Switch(_) => Some(view.widget().clone()),
+                        _ => None,
+                    })
+                    .expect("hidden files switch should be bound");
+                check!(
+                    switch_root.has_css_class("luwe-dark") == (resolved.theme == sdk::Theme::Dark)
+                        && switch_root.has_css_class("luwe-hc")
+                            == (resolved.theme == sdk::Theme::HighContrast)
+                        && switch_root.has_css_class("luwe-light")
+                            == (resolved.theme == sdk::Theme::Light),
+                    "{name}: bound switch root should carry the shared theme class"
+                );
+                if let Some(selected_row) = find_widget_by_name(
+                    &app.window,
+                    &format!(
+                        "row:{}",
+                        collection::entry_key(
+                            baseline
+                                .selection
+                                .focus()
+                                .expect("baseline selected entry should keep focus")
+                        )
+                    ),
+                ) {
+                    check!(
+                        selected_row.has_css_class("files-row-selected"),
+                        "{name}: selected row must keep its selected background class"
+                    );
+                    check!(
+                        !selected_row.has_css_class("files-row-focused"),
+                        "{name}: a selected row must not show the focus outline while the menu owns focus"
+                    );
+                }
+            }
+            let after = PresentationSnapshot::capture(shared);
+            check!(
+                after == baseline,
+                "{name}: presentation change must preserve selection, focus, menu and the in-flight job"
+            );
+        }
+        {
+            let mut app = shared.borrow_mut();
+            app.set_presentation(PresentationPreferences::default());
+        }
+        drain_main_loop(6);
+        wait_for_layout(shared);
+        {
+            let app = shared.borrow();
+            check!(
+                !app.window.has_css_class("files-theme-hc")
+                    && !app.window.has_css_class("files-theme-dark")
+                    && !app.window.has_css_class("files-opaque")
+                    && !app.window.has_css_class("files-no-shadow")
+                    && !app.window.has_css_class("files-square-frame")
+                    && !app.window.has_css_class("files-material"),
+                "returning to the neutral presentation should remove every fallback class"
+            );
+            let switch_root = app
+                .bar_views
+                .iter()
+                .find_map(|view| match view.model() {
+                    sdk::ControlModel::Switch(_) => Some(view.widget().clone()),
+                    _ => None,
+                })
+                .expect("hidden files switch should be bound");
+            check!(
+                switch_root.has_css_class("luwe-light"),
+                "returning to the neutral presentation should restore the shared light class"
+            );
+        }
+        let restored = PresentationSnapshot::capture(shared);
+        check!(
+            restored == baseline,
+            "returning to the neutral presentation must restore selection, focus, menu and the in-flight job in place"
+        );
+        // A snapshot alone could be preserved while the worker channel is
+        // detached. Send through the receiver retained before the round trip
+        // and require the same registered run to deliver it.
+        let mut second_progress = job.clone();
+        for item in &mut second_progress.items {
+            item.state = ItemState::InProgress {
+                done: 2,
+                total: Some(3),
+            };
+        }
+        job_sender
+            .send(second_progress.clone())
+            .expect("presentation round trip should keep the worker channel open");
+        {
+            let mut app = shared.borrow_mut();
+            check!(
+                app.poll_active_jobs(),
+                "progress sent after the presentation round trip should reach the job table"
+            );
+            check!(
+                app.state
+                    .jobs
+                    .first()
+                    .and_then(|job| job.items.first())
+                    .map(|item| &item.state)
+                    == second_progress.items.first().map(|item| &item.state),
+                "progress sent after the presentation round trip should update the same job slot"
+            );
+            check!(
+                app.state.active_jobs.contains_job(0),
+                "the presentation round trip must keep the live worker registered"
+            );
+            check!(
+                !job_cancel.is_cancelled(),
+                "the presentation round trip must not cancel the live worker"
+            );
+        }
+        {
+            let mut app = shared.borrow_mut();
+            app.close_menu();
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        {
+            let app = shared.borrow();
+            check!(
+                app.state.jobs.len() == 1 && app.state.jobs[0].phase == JobPhase::Running,
+                "closing the menu after the presentation round trip must not drop the in-flight job"
+            );
+        }
+        {
+            let mut finished = second_progress;
+            finished.phase = JobPhase::Finished;
+            for item in &mut finished.items {
+                item.state = ItemState::Committed {
+                    target: job_dir.join("report.txt"),
+                };
+            }
+            job_sender
+                .send(finished)
+                .expect("presentation fixture worker should accept the final snapshot");
+        }
+        drop(job_sender);
+        let drained = {
+            let mut app = shared.borrow_mut();
+            wait_for_active_job(&mut app)
+        };
+        check!(
+            drained
+                && shared
+                    .borrow()
+                    .state
+                    .jobs
+                    .first()
+                    .is_some_and(|job| job.phase == JobPhase::Finished),
+            "the live worker registered before the presentation round trip should reach completion"
+        );
+        {
+            let focused = pump_main_loop_until(shared, 2000, |app| {
+                if focused_widget_name(&app.window).as_deref() == Some("focus:action:action.hidden")
+                {
+                    return true;
+                }
+                if let Some(switch) = find_widget_by_name(&app.window, "focus:action:action.hidden")
+                {
+                    switch.grab_focus();
+                }
+                false
+            });
+            check!(
+                focused,
+                "bound switch should take focus before the live theme update, focus was {:?}",
+                focused_widget_name(&shared.borrow().window)
+            );
+        }
+        {
+            let mut app = shared.borrow_mut();
+            app.set_presentation(PresentationPreferences {
+                theme: ThemePreference::Dark,
+                ..PresentationPreferences::default()
+            });
+        }
+        drain_main_loop(6);
+        wait_for_layout(shared);
+        {
+            let app = shared.borrow();
+            let switch_root = app
+                .bar_views
+                .iter()
+                .find_map(|view| match view.model() {
+                    sdk::ControlModel::Switch(_) => Some(view.widget().clone()),
+                    _ => None,
+                })
+                .expect("hidden files switch should be bound");
+            check!(
+                switch_root.has_css_class("luwe-dark"),
+                "bound switch root should follow the live dark theme"
+            );
+            check!(
+                focused_widget_name(&app.window).as_deref() == Some("focus:action:action.hidden"),
+                "focus must return to the bound switch after the live theme update"
+            );
+            for view in app
+                .bar_views
+                .iter()
+                .chain(app.body_views.iter())
+                .chain(app.dialog_views.iter())
+            {
+                check!(
+                    view.model_revision() == app.presentation_revision,
+                    "live theme update should advance every bound SDK control"
+                );
+            }
+        }
+        {
+            let mut app = shared.borrow_mut();
+            app.set_presentation(PresentationPreferences::default());
+        }
+        drain_main_loop(6);
+        wait_for_layout(shared);
+        {
+            let app = shared.borrow();
+            check!(
+                !app.window.has_css_class("files-theme-hc")
+                    && !app.window.has_css_class("files-theme-dark")
+                    && !app.window.has_css_class("files-opaque")
+                    && !app.window.has_css_class("files-no-shadow")
+                    && !app.window.has_css_class("files-square-frame")
+                    && !app.window.has_css_class("files-material"),
+                "returning to the neutral presentation should remove every fallback class"
+            );
+            let switch_root = app
+                .bar_views
+                .iter()
+                .find_map(|view| match view.model() {
+                    sdk::ControlModel::Switch(_) => Some(view.widget().clone()),
+                    _ => None,
+                })
+                .expect("hidden files switch should be bound");
+            check!(
+                switch_root.has_css_class("luwe-light"),
+                "returning to the neutral presentation should restore the shared light class"
+            );
+            check!(
+                focused_widget_name(&app.window).as_deref() == Some("focus:action:action.hidden"),
+                "focus must stay on the bound switch after returning to the neutral theme"
+            );
+        }
+        {
+            // Same-surface capability transitions: true -> false -> unknown
+            // -> true, plus all-true to all-unknown retention.
+            let mut state = MaterialState {
+                selected: true,
+                present: true,
+                contrast_verified: true,
+            };
+            for surface in [MaterialSurface::Titlebar, MaterialSurface::Popup] {
+                check!(
+                    available.resolve_material(surface, state),
+                    "available blur and contrast should present selected material"
+                );
+                let mut unavailable = available;
+                let mut unknown = available;
+                match surface {
+                    MaterialSurface::Titlebar => {
+                        unavailable.titlebar.blur = Capability::Unavailable;
+                        unknown.titlebar.blur = Capability::Unknown;
+                    }
+                    MaterialSurface::Popup => {
+                        unavailable.popup.blur = Capability::Unavailable;
+                        unknown.popup.blur = Capability::Unknown;
+                    }
+                }
+                check!(
+                    !unavailable.resolve_material(surface, state),
+                    "unavailable blur must fall back to a solid surface"
+                );
+                state.present = false;
+                check!(
+                    !unknown.resolve_material(surface, state),
+                    "unavailable to unknown must keep the surface solid"
+                );
+                check!(
+                    available.resolve_material(surface, state),
+                    "available blur and contrast must restore selected material"
+                );
+            }
+            let unknown_all = PresentationPreferences::default();
+            check!(
+                unknown_all.resolve_material(
+                    MaterialSurface::Titlebar,
+                    MaterialState {
+                        selected: true,
+                        present: true,
+                        contrast_verified: true,
+                    }
+                ),
+                "all-true to all-unknown must retain already-present material while contrast still applies"
+            );
+            check!(
+                !unknown_all.resolve_material(
+                    MaterialSurface::Titlebar,
+                    MaterialState {
+                        selected: true,
+                        present: true,
+                        contrast_verified: false,
+                    }
+                ),
+                "all-true to all-unknown must fall back when contrast cannot be confirmed"
+            );
+            check!(
+                !unknown_all.resolve_material(MaterialSurface::Popup, MaterialState::default()),
+                "all-true to all-unknown must keep an originally solid surface solid"
+            );
+            check!(
+                !available.resolve_material(MaterialSurface::Popup, MaterialState::default()),
+                "withdrawn inputs must not enable material when none was selected"
+            );
+            let mut high_contrast_and_reduced = available;
+            high_contrast_and_reduced.theme = ThemePreference::Dark;
+            high_contrast_and_reduced.high_contrast = true;
+            high_contrast_and_reduced.reduced_transparency = true;
+            let both = high_contrast_and_reduced.resolve();
+            check!(
+                both.titlebar_opaque && both.popup_opaque && both.no_shadow,
+                "dark high contrast plus reduced transparency must force solids without shadows"
+            );
+            let mut reduced_only = high_contrast_and_reduced;
+            reduced_only.high_contrast = false;
+            let reduced_only = reduced_only.resolve();
+            check!(
+                reduced_only.titlebar_opaque
+                    && reduced_only.popup_opaque
+                    && reduced_only.no_shadow
+                    && !reduced_only.titlebar_material
+                    && !reduced_only.popup_material,
+                "withdrawing high contrast while reduced transparency remains must keep the forced solid surface"
+            );
+            let mut square_then_unknown = available;
+            square_then_unknown.outer_rounding = Capability::Unavailable;
+            let square_then_unknown = square_then_unknown.resolve();
+            check!(
+                square_then_unknown.outer_square
+                    && !square_then_unknown.titlebar_opaque
+                    && square_then_unknown.titlebar_material,
+                "outer rounding unavailable must only force the square outer frame"
+            );
+            let mut rounded_unknown = available;
+            rounded_unknown.outer_rounding = Capability::Unknown;
+            let rounded_unknown = rounded_unknown.resolve();
+            check!(
+                !rounded_unknown.outer_square
+                    && !rounded_unknown.titlebar_opaque
+                    && rounded_unknown.titlebar_material,
+                "unavailable to unknown outer rounding must only withdraw the square restriction"
+            );
+            let mut blur_unknown = available;
+            blur_unknown.titlebar.blur = Capability::Unknown;
+            let blur_unknown = blur_unknown.resolve();
+            check!(
+                !blur_unknown.titlebar_opaque && !blur_unknown.titlebar_material,
+                "unavailable to unknown blur must keep the surface solid without claiming material"
+            );
+        }
+        {
+            let mut app = shared.borrow_mut();
+            app.state.jobs.clear();
+            app.state.show_jobs = false;
+            app.state.message = None;
+            app.state.prompt = None;
+        }
+        let _ = fs::remove_dir_all(fixture.root.join("presentation-job-target"));
+        render_all(shared);
+        wait_for_layout(shared);
+    }
+
+    // Fig 28: while the item menu owns keyboard focus, the selected row
+    // keeps its selected background and check marker without a focus
+    // outline; moving focus out and back changes only keyboard focus.
+    {
+        let report = {
+            let app = shared.borrow();
+            entry_id_by_name(&app, "月报.pdf").expect("fixture report pdf")
+        };
+        let report_key = collection::entry_key(&report);
+        {
+            let mut app = shared.borrow_mut();
+            app.state.narrow = false;
+            app.state.show_sidebar = false;
+            app.state.show_properties = false;
+            app.state.mode = crate::ui::Mode::Browse;
+            app.state.jobs.clear();
+            app.state.show_jobs = false;
+            app.select_single(report.clone());
+            app.open_item_menu(report.clone(), true);
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        drain_main_loop(8);
+
+        let wide_state = |shared: &SharedApp| -> (bool, bool, Option<String>) {
+            let app = shared.borrow();
+            match find_widget_by_name(&app.window, &format!("row:{report_key}")) {
+                Some(row) => (
+                    row.has_css_class("files-row-selected"),
+                    row.has_css_class("files-row-focused"),
+                    row_marker_text(&row),
+                ),
+                None => (false, false, None),
+            }
+        };
+        let report_selected_alone = |shared: &SharedApp| {
+            let app = shared.borrow();
+            let selection = app.state.browse.selection();
+            selection.len() == 1
+                && selection.contains(&report)
+                && selection.focus() == Some(&report)
+        };
+        let focus_refresh = |shared: &SharedApp| {
+            let refresh = {
+                let app = shared.borrow();
+                find_widget_by_name(&app.window, "action.refresh")
+                    .expect("refresh action for fig 28 check")
+            };
+            refresh.grab_focus();
+        };
+        let focus_first_menu_item = |shared: &SharedApp| {
+            let item = {
+                let app = shared.borrow();
+                find_widget_by_name(&app.window, "menu-item-open")
+                    .expect("first menu item for fig 28 check")
+            };
+            item.grab_focus();
+        };
+
+        check!(
+            shared.borrow().state.context_menu.is_some(),
+            "fig 28 check should start with an open item menu"
+        );
+        check!(
+            focused_widget_name(&shared.borrow().window).as_deref() == Some("menu-item-open"),
+            "fig 28: the first menu item should own keyboard focus"
+        );
+        let (selected, focused, marker) = wide_state(shared);
+        check!(
+            selected,
+            "fig 28: the selected row must keep its selected background while the menu owns focus"
+        );
+        check!(
+            !focused,
+            "fig 28: the selected row must not show a focus outline while the menu owns focus"
+        );
+        check!(
+            marker.as_deref() == Some("✓"),
+            "fig 28: the selected row must keep its check marker while the menu owns focus"
+        );
+        check!(
+            report_selected_alone(shared),
+            "fig 28: opening the menu must not change the selection or focused item"
+        );
+
+        focus_refresh(shared);
+        drain_main_loop(6);
+        check!(
+            focused_widget_name(&shared.borrow().window).as_deref() == Some("action.refresh"),
+            "fig 28: moving focus out of the menu should reach the toolbar action"
+        );
+        check!(
+            shared.borrow().state.context_menu.is_some(),
+            "fig 28: the item menu should stay open when focus moves out"
+        );
+        let (selected, focused, marker) = wide_state(shared);
+        check!(
+            selected && !focused && marker.as_deref() == Some("✓"),
+            "fig 28: moving focus out of the menu must only change keyboard focus"
+        );
+        check!(
+            report_selected_alone(shared),
+            "fig 28: moving focus out of the menu must keep the selection"
+        );
+
+        focus_first_menu_item(shared);
+        drain_main_loop(6);
+        check!(
+            focused_widget_name(&shared.borrow().window).as_deref() == Some("menu-item-open"),
+            "fig 28: moving focus back should return to the first menu item"
+        );
+        let (selected, focused, marker) = wide_state(shared);
+        check!(
+            selected && !focused && marker.as_deref() == Some("✓"),
+            "fig 28: moving focus back into the menu must only change keyboard focus"
+        );
+        check!(
+            report_selected_alone(shared),
+            "fig 28: moving focus back into the menu must keep the selection"
+        );
+
+        {
+            let mut app = shared.borrow_mut();
+            app.close_menu();
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        drain_main_loop(8);
+        check!(
+            shared.borrow().state.context_menu.is_none(),
+            "closing the item menu should clear the menu state"
+        );
+        let (selected, focused, marker) = wide_state(shared);
+        check!(
+            selected,
+            "closing the item menu must keep the selected background"
+        );
+        check!(
+            focused,
+            "closing the item menu must return the focus outline to the selected row"
+        );
+        check!(
+            marker.as_deref() == Some("✓"),
+            "closing the item menu must keep the check marker"
+        );
+        check!(
+            report_selected_alone(shared),
+            "closing the item menu must keep the selection and focused item"
+        );
+
+        {
+            let mut app = shared.borrow_mut();
+            app.state.narrow = true;
+            app.state.show_sidebar = false;
+            app.state.show_properties = false;
+            app.select_single(report.clone());
+            app.open_item_menu(report.clone(), true);
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        drain_main_loop(8);
+        let narrow_state = |shared: &SharedApp| -> (bool, bool, Option<String>) {
+            let app = shared.borrow();
+            match find_widget_by_name(&app.window, &format!("row:{report_key}")) {
+                Some(row) => (
+                    row.has_css_class("files-row-selected"),
+                    row.has_css_class("files-row-focused"),
+                    row_name_text(&row),
+                ),
+                None => (false, false, None),
+            }
+        };
+        let (selected, focused, name) = narrow_state(shared);
+        check!(
+            selected,
+            "fig 28 narrow: the selected row must keep its selected background while the menu owns focus"
+        );
+        check!(
+            !focused,
+            "fig 28 narrow: the selected row must not show a focus outline while the menu owns focus"
+        );
+        check!(
+            name.as_deref() == Some("✓ 月报.pdf"),
+            "fig 28 narrow: the selected row must keep its check marker in the name, got {:?}",
+            name
+        );
+        focus_refresh(shared);
+        drain_main_loop(6);
+        let (selected, focused, name) = narrow_state(shared);
+        check!(
+            selected && !focused && name.as_deref() == Some("✓ 月报.pdf"),
+            "fig 28 narrow: moving focus out of the menu must only change keyboard focus"
+        );
+        check!(
+            report_selected_alone(shared),
+            "fig 28 narrow: moving focus out of the menu must keep the selection"
+        );
+        focus_first_menu_item(shared);
+        drain_main_loop(6);
+        let (selected, focused, name) = narrow_state(shared);
+        check!(
+            selected && !focused && name.as_deref() == Some("✓ 月报.pdf"),
+            "fig 28 narrow: moving focus back into the menu must only change keyboard focus"
+        );
+        check!(
+            report_selected_alone(shared),
+            "fig 28 narrow: moving focus back into the menu must keep the selection"
+        );
+        {
+            let mut app = shared.borrow_mut();
+            app.close_menu();
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        drain_main_loop(8);
+        let (selected, focused, name) = narrow_state(shared);
+        check!(
+            selected && focused && name.as_deref() == Some("✓ 月报.pdf"),
+            "fig 28 narrow: closing the menu must return the outline while keeping the selected marker"
+        );
+        check!(
+            report_selected_alone(shared),
+            "fig 28 narrow: closing the menu must keep the selection"
+        );
+    }
+
+    // The current-view marker belongs to the active view button and must
+    // not follow keyboard focus or disappear when the other view is
+    // selected.
+    {
+        let report = {
+            let app = shared.borrow();
+            entry_id_by_name(&app, "月报.pdf").expect("fixture report pdf")
+        };
+        let report_key = collection::entry_key(&report);
+        {
+            let mut app = shared.borrow_mut();
+            app.state.narrow = false;
+            app.state.show_sidebar = false;
+            app.state.show_properties = false;
+            app.state.mode = crate::ui::Mode::Browse;
+            app.state.jobs.clear();
+            app.state.show_jobs = false;
+            app.close_menu();
+            app.set_view_mode(ViewMode::List);
+            app.select_single(report.clone());
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        drain_main_loop(6);
+        let view_active = |shared: &SharedApp, name: &str| -> bool {
+            let app = shared.borrow();
+            find_widget_by_name(&app.window, name)
+                .is_some_and(|widget| widget.has_css_class("files-view-active"))
+        };
+        let report_selected_alone = |shared: &SharedApp| {
+            let app = shared.borrow();
+            let selection = app.state.browse.selection();
+            selection.len() == 1
+                && selection.contains(&report)
+                && selection.focus() == Some(&report)
+        };
+        check!(
+            view_active(shared, "focus:action:action.view.list"),
+            "the list view button should carry the current-view marker"
+        );
+        check!(
+            !view_active(shared, "focus:action:action.view.grid"),
+            "the grid view button must not carry the current-view marker while the list is active"
+        );
+        check!(
+            report_selected_alone(shared),
+            "rendering the list view should keep the selection"
+        );
+
+        {
+            let refresh = {
+                let app = shared.borrow();
+                find_widget_by_name(&app.window, "action.refresh")
+                    .expect("refresh action for view marker check")
+            };
+            refresh.grab_focus();
+        }
+        drain_main_loop(4);
+        check!(
+            view_active(shared, "focus:action:action.view.list")
+                && !view_active(shared, "focus:action:action.view.grid"),
+            "moving keyboard focus away from the view buttons must not move the current-view marker"
+        );
+        {
+            let list = {
+                let app = shared.borrow();
+                find_widget_by_name(&app.window, "focus:action:action.view.list")
+                    .expect("list view button")
+            };
+            list.grab_focus();
+        }
+        drain_main_loop(4);
+        check!(
+            view_active(shared, "focus:action:action.view.list")
+                && !view_active(shared, "focus:action:action.view.grid"),
+            "focusing the current view button must not change the current-view marker"
+        );
+
+        {
+            let mut app = shared.borrow_mut();
+            app.set_view_mode(ViewMode::Grid);
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        drain_main_loop(6);
+        check!(
+            !view_active(shared, "focus:action:action.view.list")
+                && view_active(shared, "focus:action:action.view.grid"),
+            "switching to grid should move the current-view marker to the grid button"
+        );
+        check!(
+            report_selected_alone(shared),
+            "switching to grid must keep the selection and focused item"
+        );
+        {
+            let app = shared.borrow();
+            let card = find_widget_by_name(&app.window, &format!("grid-item:{report_key}"))
+                .expect("selected grid card");
+            check!(
+                card.has_css_class("files-grid-selected"),
+                "the selected grid card should keep its selected background"
+            );
+        }
+
+        {
+            let mut app = shared.borrow_mut();
+            app.set_view_mode(ViewMode::List);
+        }
+        render_all(shared);
+        wait_for_layout(shared);
+        drain_main_loop(6);
+        check!(
+            view_active(shared, "focus:action:action.view.list")
+                && !view_active(shared, "focus:action:action.view.grid"),
+            "restoring the list view should move the current-view marker back"
+        );
+        check!(
+            report_selected_alone(shared),
+            "restoring the list view must keep the selection and focused item"
+        );
+    }
+
+    {
         let mut app = shared.borrow_mut();
         let target = std::env::temp_dir();
         app.state.volume_provider = Box::new(RealVolumeProvider);
         app.state.trash = TrashService::for_home(&app.state.home);
         app.navigate(Location::Local(LocalLocation::new(target)), true);
     }
+
+    // TC-tech-131 isolated primary-button fixture. It uses the same
+    // `visual_button` + `add_button_reason` path as ordinary Files dialogs,
+    // starts enabled, then locks in place without changing its role, label
+    // or symbolic icon. Only the fixture-local activation counter is touched.
+    {
+        let wait_fixture_draw = |window: &Window| unsafe {
+            gtk4::ffi::gtk_test_widget_wait_for_draw(
+                window.upcast_ref::<gtk4::Widget>().to_glib_none().0,
+            );
+            drain_main_loop(5);
+        };
+        let fixture_parts = |button: &GtkButton| -> (Option<String>, Option<String>, bool, bool) {
+            let Some(visual) = button
+                .child()
+                .and_then(|child| child.downcast::<GtkBox>().ok())
+            else {
+                return (None, None, false, false);
+            };
+            let mut child = visual.first_child();
+            let mut icon = None;
+            let mut label = None;
+            let mut icon_class = false;
+            let mut label_class = false;
+            while let Some(widget) = child {
+                if let Some(image) = widget.downcast_ref::<Image>() {
+                    icon = image.icon_name().map(|name| name.to_string());
+                    icon_class = image.has_css_class("files-control-icon");
+                }
+                if let Some(text) = widget.downcast_ref::<Label>() {
+                    label = Some(text.text().to_string());
+                    label_class = text.has_css_class("files-control-label");
+                }
+                child = widget.next_sibling();
+            }
+            (icon, label, icon_class, label_class)
+        };
+        let icon_theme = gtk4::IconTheme::for_display(
+            &gdk::Display::default().expect("default display for icon fixture"),
+        );
+        check!(
+            icon_theme.has_icon(PRIMARY_BUTTON_FIXTURE_ICON),
+            "fixture symbolic icon {PRIMARY_BUTTON_FIXTURE_ICON} must resolve in the icon theme"
+        );
+        for (theme, dark) in [
+            (ThemePreference::Light, false),
+            (ThemePreference::Dark, true),
+        ] {
+            let fixture = PrimaryButtonFixture::new(false);
+            let presentation = PresentationPreferences {
+                theme,
+                ..PresentationPreferences::default()
+            };
+            crate::ui::theme::apply_window_presentation(&fixture.window, presentation.resolve());
+            fixture.window.present();
+            wait_fixture_draw(&fixture.window);
+            check!(
+                fixture.window.has_css_class(if dark {
+                    "files-theme-dark"
+                } else {
+                    "files-theme-light"
+                }),
+                "{theme:?}: fixture host should carry the selected theme scope"
+            );
+            check!(
+                fixture.button.widget_name() == "fixture-apply"
+                    && fixture.button.has_css_class("files-visual-button")
+                    && fixture.button.has_css_class("files-primary-button")
+                    && fixture.button.is_sensitive(),
+                "{theme:?}: fixture primary button should start enabled on the dialog button path"
+            );
+            let (icon, label, icon_class, label_class) = fixture_parts(&fixture.button);
+            check!(
+                icon.as_deref() == Some(PRIMARY_BUTTON_FIXTURE_ICON)
+                    && icon_class
+                    && label.as_deref() == Some(PRIMARY_BUTTON_FIXTURE_LABEL)
+                    && label_class,
+                "{theme:?}: fixture primary button should keep its symbolic icon and label"
+            );
+            check!(
+                accessible_property_matches(
+                    fixture.button.upcast_ref::<gtk4::Widget>(),
+                    gtk4::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+                    PRIMARY_BUTTON_FIXTURE_LABEL
+                ),
+                "{theme:?}: fixture primary button should expose its accessible label"
+            );
+            check!(
+                fixture.count_label.text() == "激活次数：0",
+                "{theme:?}: fixture activation counter should start at zero"
+            );
+            check!(
+                accessible_state_matches(
+                    fixture.button.upcast_ref::<gtk4::Widget>(),
+                    gtk4::ffi::GTK_ACCESSIBLE_STATE_DISABLED,
+                    0
+                ),
+                "{theme:?}: enabled fixture primary button must not expose the disabled state"
+            );
+            fixture.button.emit_clicked();
+            println!(
+                "activation {theme:?} enabled count={}",
+                fixture.activations.get()
+            );
+            check!(
+                fixture.activations.get() == 1,
+                "{theme:?}: enabled fixture primary button should record one activation"
+            );
+            check!(
+                fixture.count_label.text() == "激活次数：1",
+                "{theme:?}: enabled fixture activation should update the visible counter"
+            );
+
+            fixture.lock();
+            check!(
+                !fixture.button.is_sensitive(),
+                "{theme:?}: fixture primary button should become insensitive when locked"
+            );
+            check!(
+                accessible_state_matches(
+                    fixture.button.upcast_ref::<gtk4::Widget>(),
+                    gtk4::ffi::GTK_ACCESSIBLE_STATE_DISABLED,
+                    1
+                ),
+                "{theme:?}: locked fixture primary button must expose the disabled state"
+            );
+            let (icon_after, label_after, icon_class_after, label_class_after) =
+                fixture_parts(&fixture.button);
+            check!(
+                icon_after == icon
+                    && label_after == label
+                    && icon_class_after == icon_class
+                    && label_class_after == label_class
+                    && fixture.button.has_css_class("files-primary-button"),
+                "{theme:?}: locking the fixture must keep the button role, label and icon unchanged"
+            );
+            let reason = find_widget_by_name(&fixture.window, "reason:fixture-apply");
+            let reason_label = reason.and_then(|widget| widget.downcast::<Label>().ok());
+            check!(
+                reason_label
+                    .as_ref()
+                    .is_some_and(|label| label.text() == PRIMARY_BUTTON_FIXTURE_REASON),
+                "{theme:?}: disabled fixture primary button should show its adjacent reason"
+            );
+            check!(
+                reason_label
+                    .as_ref()
+                    .is_some_and(|label| !label.is_focusable()),
+                "{theme:?}: disabled fixture reason must not enter the Tab order"
+            );
+            check!(
+                accessible_property_matches(
+                    fixture.button.upcast_ref::<gtk4::Widget>(),
+                    gtk4::ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+                    PRIMARY_BUTTON_FIXTURE_REASON
+                ),
+                "{theme:?}: disabled fixture primary button should keep its accessible description"
+            );
+            // A real X pointer click is checked by the Xvfb fixture script;
+            // here the same `clicked` signal is sent with the button in its
+            // actual insensitive state and must not record an activation.
+            fixture.button.emit_clicked();
+            println!(
+                "activation {theme:?} disabled count={}",
+                fixture.activations.get()
+            );
+            check!(
+                fixture.activations.get() == 1,
+                "{theme:?}: clicking a disabled fixture primary button must not activate"
+            );
+            check!(
+                fixture.count_label.text() == "激活次数：1",
+                "{theme:?}: disabled fixture activation attempt must leave the counter unchanged"
+            );
+            fixture.window.close();
+        }
+    }
+
     render_all(shared);
     let _ = fs::remove_dir_all(&fixture.root);
     errors

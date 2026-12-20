@@ -857,7 +857,7 @@ dependencies = [
 [[package]]
 name = "luwe-sdk-controls"
 version = "0.1.0"
-source = "git+https://github.com/tsic404/luwe-sdk?rev=94ce67102f3f38a12a32e86ea3f7796190c003b8#94ce67102f3f38a12a32e86ea3f7796190c003b8"
+source = "git+https://github.com/tsic404/luwe-sdk?rev=5dc3e3f41f100e2b8874b2e9d2e42346691e088a#5dc3e3f41f100e2b8874b2e9d2e42346691e088a"
 dependencies = [
  "gtk4",
 ]
@@ -865,7 +865,7 @@ dependencies = [
 [[package]]
 name = "luwe-sdk-locale"
 version = "0.1.0"
-source = "git+https://github.com/tsic404/luwe-sdk?rev=94ce67102f3f38a12a32e86ea3f7796190c003b8#94ce67102f3f38a12a32e86ea3f7796190c003b8"
+source = "git+https://github.com/tsic404/luwe-sdk?rev=5dc3e3f41f100e2b8874b2e9d2e42346691e088a#5dc3e3f41f100e2b8874b2e9d2e42346691e088a"
 dependencies = [
  "fixed_decimal",
  "icu",

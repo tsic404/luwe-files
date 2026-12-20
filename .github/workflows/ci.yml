@@ -29,4 +29,12 @@ jobs:
       - name: Run unit tests under Xvfb
         run: xvfb-run -a cargo test --locked --workspace
       - name: Run GTK interaction self-check under Xvfb
-        run: xvfb-run -a cargo run --locked -- --self-check
+        run: |
+          xvfb-run -a cargo run --locked -- --print-presentation > desktop.log
+          cat desktop.log
+          grep -F 'source=desktop injected=false titlebar.blur=Unknown popup.blur=Unknown shadow=Unknown outer_rounding=Unknown titlebar.material_contrast=Unknown popup.material_contrast=Unknown' desktop.log
+          xvfb-run -a cargo run --locked -- --self-check > self-check.log
+          cat self-check.log
+          grep -q '^hit-area wide ' self-check.log
+          grep -q '^hit-area narrow ' self-check.log
+          grep -qx 'luwe-files self-check ok' self-check.log
