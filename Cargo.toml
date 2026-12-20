@@ -1,0 +1,17 @@
+[package]
+name = "luwe-files"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "File manager for the LUWE desktop"
+publish = false
+
+[workspace]
+
+[dependencies]
+gtk4 = { version = "0.10", features = ["v4_8"] }
+luwe-sdk-controls = { git = "https://github.com/tsic404/luwe-sdk", rev = "94ce67102f3f38a12a32e86ea3f7796190c003b8" }
+luwe-sdk-locale = { git = "https://github.com/tsic404/luwe-sdk", rev = "94ce67102f3f38a12a32e86ea3f7796190c003b8" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

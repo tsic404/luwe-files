@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-20261213.0.638843
+    steps:
+      - name: Configure the declared Arch Linux Archive snapshot
+        run: |
+          printf 'Server = https://archive.archlinux.org/repos/2026/12/13/$repo/os/$arch\n' \
+            > /etc/pacman.d/mirrorlist
+          sed -i '/^\[options\]/a DisableDownloadTimeout' /etc/pacman.conf
+          pacman -Sy --noconfirm
+      - name: Install baseline toolchain and GTK 4
+        run: |
+          pacman -S --noconfirm --needed git rust gtk4 mesa xorg-server-xvfb xorg-xauth pkgconf
+      - uses: actions/checkout@v4
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run unit tests under Xvfb
+        run: xvfb-run -a cargo test --locked --workspace
+      - name: Run GTK interaction self-check under Xvfb
+        run: xvfb-run -a cargo run --locked -- --self-check
