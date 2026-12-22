@@ -202,6 +202,12 @@ impl CancelToken {
         }
     }
 
+    /// Stable identity for state snapshots that must notice a replaced token
+    /// even while both tokens are still uncancelled.
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.cancelled) as usize
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }

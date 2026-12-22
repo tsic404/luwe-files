@@ -32,15 +32,56 @@ Requirements: Rust 1.88 or newer, GTK 4.8 development headers, and
 cargo build --locked
 cargo run --locked -- --path /path/to/directory
 cargo run --locked -- --demo list-properties --width 1120 --height 700
+cargo run --locked -- --demo list-properties --theme dark
+cargo run --locked -- --demo narrow --width 360 --height 620 --high-contrast
 ```
 
 `--demo <name>` loads a deterministic fixture for visual checks: for example
 `list-properties`, `narrow`, `narrow-sidebar`, `narrow-properties`, `grid`,
 `search-prefix`, `search-no-match`, `empty`, `conflict`, `jobs-partial`,
 `jobs-cancelled`, `trash`, `network`, `network-error`,
-`network-no-provider`, `handoff-pending`, `handoff-cancelled`,
-`handoff-unknown`, `bookmark-save-fail`, and `pref-save-fail`. Run
-`cargo run -- --help` for all options.
+`network-no-provider`, `network-panel`, `context-menu`, `drop`,
+`address-edit`, `new-folder-error`, `empty-trash`, `handoff-pending`,
+`handoff-cancelled`, `handoff-unknown`, `handoff-directory-changed`,
+`handoff-volume-unmounted`, `bookmark-save-fail`, `pref-save-fail`,
+`presentation-fixture`, `primary-button-enabled`, and
+`primary-button-disabled`. Run `cargo run -- --help` for all options.
+
+Presentation flags expose the C-131/C-132 states to visual checks: `--theme
+light|dark`, `--high-contrast`, `--reduced-transparency`, `--no-compositing`,
+`--no-blur`, `--no-shadow`, `--no-outer-rounding`, and
+`--material-contrast-insufficient`. `--fixture-capabilities` is the explicit
+TC-tech-132 injection entry for available, unavailable and unknown values of
+`blur`, `material_contrast`, `shadow` and `outer_rounding`, including
+per-surface `titlebar.*` / `popup.*` keys. The resolved presentation feeds the
+shared 26H2 roles and fallbacks into `src/ui/theme.rs`; high contrast uses
+system GTK color roles and square geometry. Live high contrast first requests
+the host palette (`gtk-interface-contrast` when writable, otherwise
+`gtk-theme-name = HighContrast`) and then reads back the colors GTK actually
+resolves; if neither the writes nor the host palette produce the HighContrast
+Highlight/HighlightText pair, Files installs an explicit HighContrast
+named-color set above the theme and removes it when high contrast is
+withdrawn. Withdrawing also releases Files's own GTK palette overrides with
+`reset_property` instead of writing the old values back, so the host palette
+source can resume updating the same window. The GTK palette test guards and
+withdrawal cleanup release their overrides the same way, leaving no
+application-level source pinned for later tests in the same process. Unknown
+capabilities never force a fallback or enable material,
+missing blur alone keeps available shadows, and unavailable blur or material
+contrast switch only the affected surface to an opaque solid. This first
+release renders opaque surfaces throughout, which C-132 permits. The capture
+manifest records injected inputs and flags. To read the desktop directly,
+run `cargo run --locked -- --print-presentation` alone in the graphical session.
+It prints one snapshot from the desktop observer and exits. Both surfaces
+report unknown blur and material contrast, with unknown shadow and outer
+rounding. `None` means a missing reading. The opaque flags describe forced
+fallbacks. A false flag does not imply visible translucency.
+
+`primary-button-enabled` and `primary-button-disabled` are the isolated
+TC-tech-131 fixture host. They use the same dialog button and adjacent-reason
+path as ordinary Files dialogs, with the label 「应用测试值」, a symbolic icon,
+and a fixture-local activation counter only; they do not change the 「创建」
+dialog or touch the filesystem from the action.
 
 Demo scenarios and the GTK self-check use temporary local fixtures. Network
 scenarios use `MemoryNetworkProvider`; handoff scenarios use `ScriptedSession`
@@ -52,8 +93,23 @@ over the adapter interface. They are test fixtures, not live integrations.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 xvfb-run -a cargo test --locked --workspace
-xvfb-run -a cargo run --locked -- --self-check
+GDK_BACKEND=x11 xvfb-run -a cargo run --locked -- --self-check
+scripts/capture-screenshots.sh target/screenshots
 ```
+
+The self-check runs in its own process even with Files open. Use the Xvfb
+command above inside Wayland sessions too. Synthetic clicks lack a Wayland
+input serial and a compositor can dismiss the test popover. Check stdout for
+wide and narrow GTK allocations (logical pixels), the light and dark fixture
+counters (one after the enabled click and still one after the disabled click),
+and the final `luwe-files self-check ok` with exit status zero.
+
+`scripts/capture-screenshots.sh` builds the current head, runs each scenario
+under Xvfb with Openbox and Xcompmgr, crops the rendered window, and writes
+`manifest.tsv` with the full commit SHA, scenario, viewport, theme, capability
+state, input source (`formal-default`, `cli-flag` or
+`fixture-capabilities`), explicit flags and image name. It requires `xvfb-run`,
+`openbox`, `xcompmgr`, `xdotool` and ImageMagick.
 
 ## Source map
 
@@ -106,12 +162,13 @@ xvfb-run -a cargo run --locked -- --self-check
 ## Status
 
 The first implementation is present: a Rust + GTK 4 desktop application with
-unit tests and a GTK interaction self-check. The target behavior is the frozen
-design at `tsic/lume-design@0a9751a333a713cf2a57bf48f21cddc9768f66fd` under
-`luwe-files/` (C-13, C-14, C-28, C-120–C-130 and M-7; AC-11, AC-12, AC-28,
-AC-38, AC-39 and AC-120–AC-130). The authoritative behavior remains the design
-in the project design repository (`tsic/lume-design`, private; ask a
-maintainer for access), under `luwe-files/`:
+unit tests and a GTK interaction self-check. The visual and material states
+follow the frozen design at
+`tsic/lume-design@0413edcd4f4ebae93d97cb7844f117cb64a1e7fc` under
+`luwe-files/` (C-13, C-14, C-28, C-120–C-133 and M-7; AC-11, AC-12, AC-28,
+AC-38, AC-39, AC-120–AC-134 and TC-tech-131/132/133). The authoritative behavior
+remains the design in the project design repository (`tsic/lume-design`,
+private; ask a maintainer for access), under `luwe-files/`:
 
 - `01-scope.md` — position, goals, in-scope and out-of-scope work, forbidden
   behavior.
@@ -134,6 +191,10 @@ What the ordinary local entry can do now:
 - Apply one Files permission model across toolbar and menus, verify volume
   generations and network disconnects while watching, and expose real image
   previews when readable (falling back to type icons).
+- Apply the shared 26H2 control and surface roles for light, dark, high
+  contrast, reduced transparency, missing compositing, missing blur or shadow,
+  missing outer rounding and insufficient material contrast without changing
+  the current selection, focus or job state.
 - Prepare C-129 semantic handoff requests and reconcile dispatch/cancel/query
   over the adapter interface, including repeated activation and unknown first
   dispatch handling.
@@ -166,8 +227,18 @@ What is currently exercised only through fixtures or replaceable adapters:
 - Locale date formatting uses `luwe-sdk-locale` when its runtime data is
   installed at `/usr/share/luwe-sdk/data`; otherwise it falls back to the
   session's libc local-time format.
-- `luwe-sdk` and `luwe-sdk-locale` are pinned to unpublished git revision
-  `94ce67102f3f38a12a32e86ea3f7796190c003b8` until packages are released.
+- The shared switch uses `luwe-sdk`'s `bind_switch` state labels (`开/关` for
+  Chinese, SDK `On/Off` fallback otherwise). `luwe-sdk` and `luwe-sdk-locale`
+  are pinned to git revision
+  `5dc3e3f41f100e2b8874b2e9d2e42346691e088a` until packages are released.
+- Reduced-motion page states are deferred to TSI-5422, and the optional
+  icon-binding entry for `Button` and `NavigationItem` (C-52/C-133) is deferred
+  to TSI-5423. Files keeps the existing text/icon composition without
+  overriding shared styles.
+- The four decorative capabilities (blur, shadow, outer rounding and material
+  contrast) are unknown at the ordinary entry, as C-132 requires; their
+  readable/unavailable values are injected only by explicit fixtures, and
+  unknown values neither force fallback nor enable material.
 
 ## Contributing
 

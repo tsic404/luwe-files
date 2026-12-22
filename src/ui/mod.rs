@@ -9,9 +9,11 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
+use gtk4::glib::translate::{ToGlibPtr, ToGlibPtrMut};
 use gtk4::prelude::*;
 use gtk4::{
-    glib, Application, ApplicationWindow, Box as GtkBox, HeaderBar, Image, Label, Orientation,
+    gdk, gio, glib, Application, ApplicationWindow, Box as GtkBox, HeaderBar, Image, Label,
+    Orientation,
 };
 use luwe_sdk_controls::{
     AccessibilityPreferences, DisplayTokens, MessageSeverity, Theme, UserEventKind, View,
@@ -67,6 +69,884 @@ pub enum ViewBinding {
 pub enum Mode {
     Browse,
     Trash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreference {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PresentationPreferences {
+    pub theme: ThemePreference,
+    pub high_contrast: bool,
+    pub reduced_transparency: bool,
+    pub no_compositing: bool,
+    pub titlebar: SurfaceCapabilities,
+    pub popup: SurfaceCapabilities,
+    pub shadow: Capability,
+    pub outer_rounding: Capability,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Capability {
+    #[default]
+    Unknown,
+    Available,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SurfaceCapabilities {
+    pub blur: Capability,
+    pub material_contrast: Capability,
+}
+
+impl SurfaceCapabilities {
+    pub const fn available() -> Self {
+        Self {
+            blur: Capability::Available,
+            material_contrast: Capability::Available,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterialSurface {
+    Titlebar,
+    Popup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MaterialState {
+    pub selected: bool,
+    pub present: bool,
+    pub contrast_verified: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presentation {
+    pub theme: Theme,
+    pub high_contrast: bool,
+    pub titlebar_opaque: bool,
+    pub popup_opaque: bool,
+    pub no_shadow: bool,
+    pub outer_square: bool,
+    pub titlebar_material: bool,
+    pub popup_material: bool,
+}
+
+impl PresentationPreferences {
+    pub fn resolve(self) -> Presentation {
+        let high_contrast = self.high_contrast;
+        let theme = if high_contrast {
+            Theme::HighContrast
+        } else {
+            match self.theme {
+                ThemePreference::Light => Theme::Light,
+                ThemePreference::Dark => Theme::Dark,
+            }
+        };
+        let forced_opaque = high_contrast || self.reduced_transparency || self.no_compositing;
+        let titlebar_opaque = forced_opaque
+            || self.titlebar.blur == Capability::Unavailable
+            || self.titlebar.material_contrast == Capability::Unavailable;
+        let popup_opaque = forced_opaque
+            || self.popup.blur == Capability::Unavailable
+            || self.popup.material_contrast == Capability::Unavailable;
+        let no_shadow = forced_opaque || self.shadow == Capability::Unavailable;
+        let outer_square = self.outer_rounding == Capability::Unavailable;
+        // Unknown never enables material: both blur and contrast must be
+        // readable and true, and no forced solid rule may apply.
+        let titlebar_material = !titlebar_opaque
+            && self.titlebar.blur == Capability::Available
+            && self.titlebar.material_contrast == Capability::Available;
+        let popup_material = !popup_opaque
+            && self.popup.blur == Capability::Available
+            && self.popup.material_contrast == Capability::Available;
+        Presentation {
+            theme,
+            high_contrast,
+            titlebar_opaque,
+            popup_opaque,
+            no_shadow,
+            outer_square,
+            titlebar_material,
+            popup_material,
+        }
+    }
+
+    /// Material acquisition is judged on the surface that actually renders.
+    /// Unknown keeps an already-present material only while its contrast
+    /// verification still applies, and never starts material from a solid
+    /// baseline.
+    pub fn resolve_material(self, surface: MaterialSurface, previous: MaterialState) -> bool {
+        let capabilities = match surface {
+            MaterialSurface::Titlebar => self.titlebar,
+            MaterialSurface::Popup => self.popup,
+        };
+        let forced = self.high_contrast
+            || self.reduced_transparency
+            || self.no_compositing
+            || capabilities.blur == Capability::Unavailable
+            || capabilities.material_contrast == Capability::Unavailable;
+        if forced {
+            return false;
+        }
+        match (capabilities.blur, capabilities.material_contrast) {
+            (Capability::Available, Capability::Available) => previous.selected,
+            (Capability::Unknown, _) | (_, Capability::Unknown) => {
+                previous.present && previous.contrast_verified
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Raw desktop signals that affect the Files presentation layer.
+///
+/// Every field is optional so a host without that signal leaves the
+/// preference at its neutral value instead of inventing one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopObservationInputs {
+    pub gsettings_color_scheme: Option<String>,
+    pub gtk_color_scheme: Option<GtkColorScheme>,
+    pub gtk_theme_name: Option<String>,
+    pub prefer_dark_theme: Option<bool>,
+    pub gsettings_high_contrast: Option<bool>,
+    pub gtk_contrast: Option<GtkContrast>,
+    pub gsettings_reduced_transparency: Option<bool>,
+    pub composited: Option<bool>,
+    pub blur_available: Option<bool>,
+    pub shadow_available: Option<bool>,
+    pub outer_rounding_available: Option<bool>,
+    pub material_contrast_sufficient: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GtkColorScheme {
+    Unsupported,
+    Default,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GtkContrast {
+    Unsupported,
+    NoPreference,
+    More,
+    Less,
+}
+
+/// Maps observed desktop signals to the shared presentation preferences.
+pub fn observed_preferences(inputs: &DesktopObservationInputs) -> PresentationPreferences {
+    let capability = |value: Option<bool>| match value {
+        Some(true) => Capability::Available,
+        Some(false) => Capability::Unavailable,
+        None => Capability::Unknown,
+    };
+    let theme_name = inputs
+        .gtk_theme_name
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let high_contrast = inputs.gsettings_high_contrast.unwrap_or(false)
+        || inputs.gtk_contrast == Some(GtkContrast::More)
+        || theme_name_is_high_contrast(&theme_name);
+    let dark = match inputs.gsettings_color_scheme.as_deref() {
+        Some("prefer-dark") => true,
+        Some("prefer-light") => false,
+        _ => match inputs.gtk_color_scheme {
+            Some(GtkColorScheme::Dark) => true,
+            Some(GtkColorScheme::Light) => false,
+            _ => inputs.prefer_dark_theme.unwrap_or(false) || theme_name.contains("dark"),
+        },
+    };
+    PresentationPreferences {
+        theme: if dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        },
+        high_contrast,
+        reduced_transparency: inputs.gsettings_reduced_transparency.unwrap_or(false),
+        no_compositing: inputs.composited == Some(false),
+        titlebar: SurfaceCapabilities {
+            blur: capability(inputs.blur_available),
+            material_contrast: capability(inputs.material_contrast_sufficient),
+        },
+        popup: SurfaceCapabilities {
+            blur: capability(inputs.blur_available),
+            material_contrast: capability(inputs.material_contrast_sufficient),
+        },
+        shadow: capability(inputs.shadow_available),
+        outer_rounding: capability(inputs.outer_rounding_available),
+    }
+}
+
+/// Keeps the host's GTK settings, GNOME GSettings and GDK display objects
+/// alive so their change notifications can reach the active Files window.
+pub struct DesktopObserver {
+    interface: Option<gio::Settings>,
+    a11y: Option<gio::Settings>,
+    settings: Option<gtk4::Settings>,
+    display: Option<gdk::Display>,
+    gtk_palette: RefCell<GtkPaletteState>,
+}
+
+const HIGH_CONTRAST_GTK_THEME: &str = "HighContrast";
+
+// GTK's HighContrast system palette. Only installed when the host cannot
+// resolve its own high-contrast Highlight/HighlightText roles.
+const HIGH_CONTRAST_FALLBACK_CSS: &str = "\
+@define-color theme_bg_color #FDFDFC;
+@define-color theme_base_color #FFFFFF;
+@define-color theme_fg_color #272C2E;
+@define-color theme_selected_bg_color #1B6ACB;
+@define-color theme_selected_fg_color #FFFFFF;
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropertyState {
+    Absent,
+    PresentUnwritable,
+    PresentWritable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HighContrastOutcome {
+    NotNeeded,
+    HostAlreadyHighContrast,
+    SystemContrastProperty,
+    SystemThemeName,
+    NamedColorFallback,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPaletteColors {
+    pub frame: String,
+    pub base: String,
+    pub text: String,
+    pub selected_bg: String,
+    pub selected_fg: String,
+}
+
+impl ResolvedPaletteColors {
+    fn meets_high_contrast(&self) -> bool {
+        contrast_ratio(&self.selected_fg, &self.selected_bg) >= 4.5
+            && contrast_ratio(&self.text, &self.base) >= 4.5
+            && contrast_ratio(&self.text, &self.frame) >= 4.5
+            && contrast_ratio(&self.selected_bg, &self.base) >= 3.0
+    }
+}
+
+pub(crate) trait PaletteEnvironment {
+    fn contrast_property(&self) -> PropertyState;
+    fn theme_name_property(&self) -> PropertyState;
+    fn read_contrast(&self) -> Option<i32>;
+    fn read_theme_name(&self) -> Option<String>;
+    fn write_contrast(&mut self, raw: i32);
+    fn write_theme_name(&mut self, name: &str);
+    fn reset_contrast(&mut self);
+    fn reset_theme_name(&mut self);
+    fn resolve_palette(&mut self) -> Option<ResolvedPaletteColors>;
+    fn install_named_color_fallback(&mut self, state: &mut GtkPaletteState) -> bool;
+    fn remove_named_color_fallback(&mut self, state: &mut GtkPaletteState);
+}
+
+pub(crate) struct GtkPaletteEnvironment<'a> {
+    settings: &'a gtk4::Settings,
+    display: Option<gdk::Display>,
+}
+
+impl<'a> GtkPaletteEnvironment<'a> {
+    pub(crate) fn new(settings: &'a gtk4::Settings) -> Self {
+        Self {
+            settings,
+            display: gdk::Display::default(),
+        }
+    }
+}
+
+impl PaletteEnvironment for GtkPaletteEnvironment<'_> {
+    fn contrast_property(&self) -> PropertyState {
+        gtk_property_state(self.settings, "gtk-interface-contrast")
+    }
+
+    fn theme_name_property(&self) -> PropertyState {
+        gtk_property_state(self.settings, "gtk-theme-name")
+    }
+
+    fn read_contrast(&self) -> Option<i32> {
+        gtk_enum_property(self.settings, "gtk-interface-contrast")
+    }
+
+    fn read_theme_name(&self) -> Option<String> {
+        gtk_string_property(self.settings, "gtk-theme-name")
+    }
+
+    fn write_contrast(&mut self, raw: i32) {
+        set_gtk_enum_property(self.settings, "gtk-interface-contrast", raw);
+    }
+
+    fn write_theme_name(&mut self, name: &str) {
+        self.settings.set_property("gtk-theme-name", name);
+    }
+
+    fn reset_contrast(&mut self) {
+        self.settings.reset_property("gtk-interface-contrast");
+    }
+
+    fn reset_theme_name(&mut self) {
+        self.settings.reset_property("gtk-theme-name");
+    }
+
+    fn resolve_palette(&mut self) -> Option<ResolvedPaletteColors> {
+        let probe = gtk4::Box::new(Orientation::Vertical, 0);
+        let context = probe.style_context();
+        let lookup = |role: &str| {
+            context.lookup_color(role).map(|color| {
+                format!(
+                    "#{:02X}{:02X}{:02X}",
+                    (color.red() * 255.0).round() as u8,
+                    (color.green() * 255.0).round() as u8,
+                    (color.blue() * 255.0).round() as u8
+                )
+            })
+        };
+        Some(ResolvedPaletteColors {
+            frame: lookup("theme_bg_color")?,
+            base: lookup("theme_base_color")?,
+            text: lookup("theme_fg_color")?,
+            selected_bg: lookup("theme_selected_bg_color")?,
+            selected_fg: lookup("theme_selected_fg_color")?,
+        })
+    }
+
+    fn install_named_color_fallback(&mut self, state: &mut GtkPaletteState) -> bool {
+        let Some(display) = self.display.as_ref() else {
+            return false;
+        };
+        if state.fallback_provider.is_none() {
+            let provider = gtk4::CssProvider::new();
+            provider.load_from_data(HIGH_CONTRAST_FALLBACK_CSS);
+            state.fallback_provider = Some(provider);
+        }
+        if !state.fallback_active {
+            let Some(provider) = state.fallback_provider.as_ref() else {
+                return false;
+            };
+            gtk4::style_context_add_provider_for_display(
+                display,
+                provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+            );
+            state.fallback_active = true;
+        }
+        true
+    }
+
+    fn remove_named_color_fallback(&mut self, state: &mut GtkPaletteState) {
+        if !state.fallback_active {
+            return;
+        }
+        let Some(provider) = state.fallback_provider.as_ref() else {
+            state.fallback_active = false;
+            return;
+        };
+        if let Some(display) = self.display.as_ref() {
+            gtk4::style_context_remove_provider_for_display(display, provider);
+        }
+        state.fallback_active = false;
+    }
+}
+
+/// Host GTK palette values are tracked separately from the temporary
+/// high-contrast palette this app requests, so reading GTK back after our own
+/// write does not look like an external high-contrast preference.
+#[derive(Default)]
+pub(crate) struct GtkPaletteState {
+    host_theme_name: Option<String>,
+    host_contrast: Option<i32>,
+    applied_contrast: Option<i32>,
+    applied_theme_name: Option<String>,
+    fallback_provider: Option<gtk4::CssProvider>,
+    fallback_active: bool,
+}
+
+impl GtkPaletteState {
+    pub(crate) fn read(settings: Option<&gtk4::Settings>) -> Self {
+        let Some(settings) = settings else {
+            return Self::default();
+        };
+        Self {
+            host_theme_name: gtk_string_property(settings, "gtk-theme-name"),
+            host_contrast: gtk_enum_property(settings, "gtk-interface-contrast"),
+            ..Self::default()
+        }
+    }
+}
+
+impl DesktopObserver {
+    fn new() -> Option<Self> {
+        let display = gdk::Display::default();
+        let settings = gtk4::Settings::default();
+        if display.is_none() && settings.is_none() {
+            return None;
+        }
+        let a11y = open_gsettings("org.gnome.desktop.a11y.interface", "high-contrast");
+        let gtk_palette = RefCell::new(GtkPaletteState::read(settings.as_ref()));
+        Some(Self {
+            interface: open_gsettings("org.gnome.desktop.interface", "color-scheme"),
+            a11y,
+            settings,
+            display,
+            gtk_palette,
+        })
+    }
+
+    pub fn observe(&self) -> PresentationPreferences {
+        let preferences = observed_preferences(&self.inputs());
+        if let Some(settings) = &self.settings {
+            let mut state = self.gtk_palette.borrow_mut();
+            let _ = sync_gtk_high_contrast_palette(settings, &mut state, preferences.high_contrast);
+        }
+        preferences
+    }
+
+    fn inputs(&self) -> DesktopObservationInputs {
+        if let Some(settings) = &self.settings {
+            let mut state = self.gtk_palette.borrow_mut();
+            if state.applied_theme_name.is_none() {
+                state.host_theme_name = gtk_string_property(settings, "gtk-theme-name");
+            }
+            if state.applied_contrast.is_none() {
+                state.host_contrast = gtk_enum_property(settings, "gtk-interface-contrast");
+            }
+        }
+        let gtk_palette = self.gtk_palette.borrow();
+        DesktopObservationInputs {
+            gsettings_color_scheme: self
+                .interface
+                .as_ref()
+                .map(|settings| settings.string("color-scheme").to_string()),
+            gtk_color_scheme: self.settings.as_ref().and_then(gtk_color_scheme_property),
+            gtk_theme_name: gtk_palette.host_theme_name.clone(),
+            prefer_dark_theme: self.settings.as_ref().and_then(|settings| {
+                gtk_bool_property(settings, "gtk-application-prefer-dark-theme")
+            }),
+            gsettings_high_contrast: self
+                .a11y
+                .as_ref()
+                .map(|settings| settings.boolean("high-contrast")),
+            gtk_contrast: gtk_palette.host_contrast.map(contrast_from_raw),
+            gsettings_reduced_transparency: self.a11y.as_ref().and_then(|settings| {
+                let schema = settings.settings_schema()?;
+                schema
+                    .has_key("reduced-transparency")
+                    .then(|| settings.boolean("reduced-transparency"))
+            }),
+            composited: self.display.as_ref().map(|display| display.is_composited()),
+            blur_available: None,
+            shadow_available: None,
+            outer_rounding_available: None,
+            material_contrast_sufficient: None,
+        }
+    }
+
+    fn connect_signals(self: &Rc<Self>, shared: &SharedApp) {
+        let weak = Rc::downgrade(shared);
+        if let Some(settings) = &self.settings {
+            if settings
+                .find_property("gtk-interface-color-scheme")
+                .is_some()
+            {
+                let refresh = weak.clone();
+                settings.connect_notify_local(Some("gtk-interface-color-scheme"), move |_, _| {
+                    schedule_desktop_refresh(refresh.clone())
+                });
+            }
+            if settings.find_property("gtk-interface-contrast").is_some() {
+                let refresh = weak.clone();
+                let observer = Rc::downgrade(self);
+                settings.connect_notify_local(
+                    Some("gtk-interface-contrast"),
+                    move |settings, _| {
+                        let changed = match observer.upgrade() {
+                            Some(observer) => observer.record_gtk_contrast(settings),
+                            None => true,
+                        };
+                        if changed {
+                            schedule_desktop_refresh(refresh.clone());
+                        }
+                    },
+                );
+            }
+            let refresh = weak.clone();
+            let observer = Rc::downgrade(self);
+            settings.connect_notify_local(Some("gtk-theme-name"), move |settings, _| {
+                let changed = match observer.upgrade() {
+                    Some(observer) => observer.record_gtk_theme_name(settings),
+                    None => true,
+                };
+                if changed {
+                    schedule_desktop_refresh(refresh.clone());
+                }
+            });
+            let refresh = weak.clone();
+            settings
+                .connect_notify_local(Some("gtk-application-prefer-dark-theme"), move |_, _| {
+                    schedule_desktop_refresh(refresh.clone())
+                });
+        }
+        if let Some(interface) = &self.interface {
+            let refresh = weak.clone();
+            interface.connect_changed(Some("color-scheme"), move |_, _| {
+                schedule_desktop_refresh(refresh.clone())
+            });
+        }
+        if let Some(a11y) = &self.a11y {
+            let schema = a11y.settings_schema();
+            let keys: Vec<&str> = ["high-contrast", "reduced-transparency"]
+                .into_iter()
+                .filter(|key| schema.as_ref().is_some_and(|schema| schema.has_key(key)))
+                .collect();
+            for key in keys {
+                let refresh = weak.clone();
+                a11y.connect_changed(Some(key), move |_, _| {
+                    schedule_desktop_refresh(refresh.clone())
+                });
+            }
+        }
+        if let Some(display) = &self.display {
+            let refresh = weak.clone();
+            display.connect_notify_local(Some("composited"), move |_, _| {
+                schedule_desktop_refresh(refresh.clone())
+            });
+        }
+    }
+
+    fn record_gtk_contrast(&self, settings: &gtk4::Settings) -> bool {
+        let current = gtk_enum_property(settings, "gtk-interface-contrast");
+        let Ok(mut state) = self.gtk_palette.try_borrow_mut() else {
+            return false;
+        };
+        if matches!(
+            &state.applied_contrast,
+            Some(applied) if current == Some(*applied)
+        ) {
+            return false;
+        }
+        state.host_contrast = current;
+        true
+    }
+
+    fn record_gtk_theme_name(&self, settings: &gtk4::Settings) -> bool {
+        let current = gtk_string_property(settings, "gtk-theme-name");
+        let Ok(mut state) = self.gtk_palette.try_borrow_mut() else {
+            return false;
+        };
+        if matches!(
+            &state.applied_theme_name,
+            Some(applied) if current.as_deref() == Some(applied.as_str())
+        ) {
+            return false;
+        }
+        state.host_theme_name = current;
+        true
+    }
+}
+
+/// Requests the high-contrast system palette when the desktop asks for high
+/// contrast, verifies the colors GTK actually resolves, and falls back to an
+/// explicit HighContrast named-color set when the host drops or ignores the
+/// system writes. The high-contrast CSS keeps referencing the system roles;
+/// withdrawing the preference releases Files's application-level overrides so
+/// the host palette can take effect again.
+pub(crate) fn sync_gtk_high_contrast_palette(
+    settings: &gtk4::Settings,
+    state: &mut GtkPaletteState,
+    high_contrast: bool,
+) -> HighContrastOutcome {
+    let mut env = GtkPaletteEnvironment::new(settings);
+    sync_high_contrast_palette(&mut env, state, high_contrast)
+}
+
+pub(crate) fn sync_high_contrast_palette<E: PaletteEnvironment>(
+    env: &mut E,
+    state: &mut GtkPaletteState,
+    high_contrast: bool,
+) -> HighContrastOutcome {
+    if !high_contrast {
+        env.remove_named_color_fallback(state);
+        restore_system_override(env, state);
+        return HighContrastOutcome::NotNeeded;
+    }
+    reconcile_applied_overrides(env, state);
+    // Verify the host palette, not the fallback provider installed by an
+    // earlier pass, so a previous fallback cannot mask a broken system role.
+    env.remove_named_color_fallback(state);
+
+    let host_is_high_contrast = state.host_contrast.map(contrast_from_raw)
+        == Some(GtkContrast::More)
+        || state
+            .host_theme_name
+            .as_deref()
+            .is_some_and(theme_name_is_high_contrast);
+    let mut outcome = if host_is_high_contrast {
+        HighContrastOutcome::HostAlreadyHighContrast
+    } else if state.applied_theme_name.is_some() {
+        HighContrastOutcome::SystemThemeName
+    } else if state.applied_contrast.is_some() {
+        HighContrastOutcome::SystemContrastProperty
+    } else {
+        HighContrastOutcome::Unresolved
+    };
+    let mut verified = env
+        .resolve_palette()
+        .is_some_and(|colors| colors.meets_high_contrast());
+
+    if !verified
+        && !host_is_high_contrast
+        && state.applied_contrast.is_none()
+        && env.contrast_property() == PropertyState::PresentWritable
+    {
+        let applied = gtk_contrast_raw(GtkContrast::More);
+        env.write_contrast(applied);
+        state.applied_contrast = Some(applied);
+        verified = env
+            .resolve_palette()
+            .is_some_and(|colors| colors.meets_high_contrast());
+        if verified {
+            outcome = HighContrastOutcome::SystemContrastProperty;
+        }
+    }
+
+    if !verified
+        && !host_is_high_contrast
+        && state.applied_theme_name.is_none()
+        && state.host_theme_name.is_some()
+        && env.theme_name_property() == PropertyState::PresentWritable
+    {
+        env.write_theme_name(HIGH_CONTRAST_GTK_THEME);
+        state.applied_theme_name = Some(HIGH_CONTRAST_GTK_THEME.to_string());
+        verified = env
+            .resolve_palette()
+            .is_some_and(|colors| colors.meets_high_contrast());
+        if verified {
+            outcome = HighContrastOutcome::SystemThemeName;
+        }
+    }
+
+    if verified {
+        return outcome;
+    }
+
+    env.install_named_color_fallback(state);
+    if env
+        .resolve_palette()
+        .is_some_and(|colors| colors.meets_high_contrast())
+    {
+        HighContrastOutcome::NamedColorFallback
+    } else {
+        HighContrastOutcome::Unresolved
+    }
+}
+
+fn reconcile_applied_overrides<E: PaletteEnvironment>(env: &E, state: &mut GtkPaletteState) {
+    if let Some(applied) = &state.applied_contrast {
+        if env.read_contrast() != Some(*applied) {
+            state.applied_contrast = None;
+            state.host_contrast = env.read_contrast();
+        }
+    }
+    if let Some(applied) = &state.applied_theme_name {
+        if env.read_theme_name().as_deref() != Some(applied.as_str()) {
+            state.applied_theme_name = None;
+            state.host_theme_name = env.read_theme_name();
+        }
+    }
+}
+
+fn restore_system_override<E: PaletteEnvironment>(env: &mut E, state: &mut GtkPaletteState) {
+    if state.applied_contrast.take().is_some() {
+        env.reset_contrast();
+    }
+    if state.applied_theme_name.take().is_some() {
+        env.reset_theme_name();
+    }
+}
+
+fn contrast_ratio(foreground: &str, background: &str) -> f64 {
+    let foreground = relative_luminance(foreground);
+    let background = relative_luminance(background);
+    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
+}
+
+fn relative_luminance(hex: &str) -> f64 {
+    let hex = hex.trim_start_matches('#');
+    let channel = |range: std::ops::Range<usize>| {
+        let value = u8::from_str_radix(&hex[range], 16).unwrap_or(0) as f64 / 255.0;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(0..2) + 0.7152 * channel(2..4) + 0.0722 * channel(4..6)
+}
+
+fn open_gsettings(schema_id: &str, key: &str) -> Option<gio::Settings> {
+    let source = gio::SettingsSchemaSource::default()?;
+    let schema = source.lookup(schema_id, true)?;
+    if !schema.has_key(key) {
+        return None;
+    }
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None::<&str>,
+    ))
+}
+
+fn gtk_bool_property(settings: &gtk4::Settings, name: &str) -> Option<bool> {
+    settings.find_property(name)?;
+    settings.property_value(name).get::<bool>().ok()
+}
+
+fn gtk_string_property(settings: &gtk4::Settings, name: &str) -> Option<String> {
+    settings.find_property(name)?;
+    settings.property_value(name).get::<String>().ok()
+}
+
+fn gtk_enum_property(settings: &gtk4::Settings, name: &str) -> Option<i32> {
+    settings.find_property(name)?;
+    let value = settings.property_value(name);
+    if !value.type_().is_a(glib::Type::ENUM) && value.type_() != glib::Type::I32 {
+        return None;
+    }
+    if value.type_() == glib::Type::I32 {
+        value.get::<i32>().ok()
+    } else {
+        Some(unsafe { glib::gobject_ffi::g_value_get_enum(value.to_glib_none().0) })
+    }
+}
+
+#[cfg(test)]
+fn gtk_enum_property_is_writable(settings: &gtk4::Settings, name: &str) -> bool {
+    gtk_property_state(settings, name) == PropertyState::PresentWritable
+}
+
+fn gtk_property_state(settings: &gtk4::Settings, name: &str) -> PropertyState {
+    match settings.find_property(name) {
+        None => classify_property(false, false),
+        Some(property) => {
+            classify_property(true, property.flags().contains(glib::ParamFlags::WRITABLE))
+        }
+    }
+}
+
+fn classify_property(exists: bool, writable: bool) -> PropertyState {
+    match (exists, writable) {
+        (false, _) => PropertyState::Absent,
+        (true, true) => PropertyState::PresentWritable,
+        (true, false) => PropertyState::PresentUnwritable,
+    }
+}
+
+fn set_gtk_enum_property(settings: &gtk4::Settings, name: &str, raw: i32) {
+    let Some(property) = settings.find_property(name) else {
+        return;
+    };
+    if !property.flags().contains(glib::ParamFlags::WRITABLE) {
+        return;
+    }
+    let mut value = glib::Value::from_type(property.value_type());
+    unsafe {
+        glib::gobject_ffi::g_value_set_enum(value.to_glib_none_mut().0, raw);
+    }
+    settings.set_property_from_value(name, &value);
+}
+
+fn gtk_color_scheme_property(settings: &gtk4::Settings) -> Option<GtkColorScheme> {
+    gtk_enum_property(settings, "gtk-interface-color-scheme").map(color_scheme_from_raw)
+}
+
+fn color_scheme_from_raw(raw: i32) -> GtkColorScheme {
+    match raw {
+        0 => GtkColorScheme::Unsupported,
+        1 => GtkColorScheme::Default,
+        2 => GtkColorScheme::Dark,
+        3 => GtkColorScheme::Light,
+        _ => GtkColorScheme::Default,
+    }
+}
+
+fn gtk_contrast_property(settings: &gtk4::Settings) -> Option<GtkContrast> {
+    gtk_enum_property(settings, "gtk-interface-contrast").map(contrast_from_raw)
+}
+
+fn contrast_from_raw(raw: i32) -> GtkContrast {
+    match raw {
+        0 => GtkContrast::Unsupported,
+        1 => GtkContrast::NoPreference,
+        2 => GtkContrast::More,
+        3 => GtkContrast::Less,
+        _ => GtkContrast::NoPreference,
+    }
+}
+
+fn gtk_contrast_raw(value: GtkContrast) -> i32 {
+    match value {
+        GtkContrast::Unsupported => 0,
+        GtkContrast::NoPreference => 1,
+        GtkContrast::More => 2,
+        GtkContrast::Less => 3,
+    }
+}
+
+fn theme_name_is_high_contrast(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("highcontrast") || name.contains("high contrast")
+}
+
+fn schedule_desktop_refresh(weak: Weak<RefCell<App>>) {
+    glib::idle_add_local_once(move || {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        let observer = {
+            let app = shared.borrow();
+            app.desktop_observer.clone()
+        };
+        let Some(observer) = observer else {
+            return;
+        };
+        let preferences = observer.observe();
+        let mut app = shared.borrow_mut();
+        if app.state.presentation != preferences {
+            app.set_presentation(preferences);
+        }
+    });
+}
+
+fn install_desktop_observer(shared: &SharedApp) -> Option<Rc<DesktopObserver>> {
+    let observer = DesktopObserver::new().map(Rc::new)?;
+    {
+        let mut app = shared.borrow_mut();
+        app.desktop_observer = Some(Rc::clone(&observer));
+    }
+    // A change that lands between the startup read and subscription would
+    // otherwise leave the window on an outdated presentation until the next
+    // unrelated signal.
+    observer.connect_signals(shared);
+    let preferences = observer.observe();
+    shared.borrow_mut().set_presentation(preferences);
+    Some(observer)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,14 +1024,14 @@ pub struct DropMenuState {
     pub target_binding: PathBinding,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathBinding {
     pub path: PathBuf,
     pub identity: FileIdentity,
     pub volume: VolumeInstance,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuTarget {
     Entries {
         entries: Vec<Entry>,
@@ -173,7 +1053,7 @@ pub enum MenuTarget {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMenuState {
     pub trigger: MenuTrigger,
     pub model: MenuModel,
@@ -200,6 +1080,10 @@ pub struct JobPollResult {
 impl ActiveJobs {
     pub fn is_empty(&self) -> bool {
         self.runs.is_empty()
+    }
+
+    pub(crate) fn runs(&self) -> &[ActiveJobRun] {
+        &self.runs
     }
 
     pub fn contains_job(&self, index: usize) -> bool {
@@ -322,6 +1206,7 @@ pub struct AppState {
     pub more_paths_open: bool,
     pub watch: DirectoryWatch,
     pub volume_provider: Box<dyn VolumeProvider>,
+    pub presentation: PresentationPreferences,
 }
 
 pub struct App {
@@ -334,12 +1219,15 @@ pub struct App {
     pub dialog_views: Vec<View>,
     pub dialog_window: Option<gtk4::Window>,
     pub dialog_kind: Option<String>,
+    pub fixture_window: Option<gtk4::Window>,
     pub jobs_window: Option<gtk4::Window>,
     pub context_popover: Option<gtk4::Popover>,
     pub auxiliary_popover: Option<gtk4::Popover>,
     pub menu_generation: u64,
     pub focus_after_render: Option<String>,
     pub exit_after_ms: Option<u64>,
+    pub desktop_observer: Option<Rc<DesktopObserver>>,
+    pub presentation_revision: i64,
 }
 
 #[derive(Clone)]
@@ -353,6 +1241,8 @@ pub struct UiOptions {
     pub demo: Option<String>,
     pub exit_after_ms: Option<u64>,
     pub self_check: bool,
+    pub observe_desktop: bool,
+    pub presentation: PresentationPreferences,
 }
 
 impl Default for UiOptions {
@@ -367,6 +1257,8 @@ impl Default for UiOptions {
             demo: None,
             exit_after_ms: None,
             self_check: false,
+            observe_desktop: true,
+            presentation: PresentationPreferences::default(),
         }
     }
 }
@@ -405,12 +1297,6 @@ impl DropFs for DisplayDropFs {
     }
     fn can_remove(&self, path: &Path) -> bool {
         LocalFs::can_remove_entry(path)
-    }
-}
-
-pub fn tokens() -> DisplayTokens {
-    DisplayTokens {
-        theme: Theme::Light,
     }
 }
 
@@ -492,11 +1378,73 @@ impl AppState {
             more_paths_open: false,
             watch: DirectoryWatch::new(),
             volume_provider: Box::new(RealVolumeProvider),
+            presentation: options.presentation,
         }
     }
 }
 
 impl App {
+    pub fn presentation(&self) -> Presentation {
+        self.state.presentation.resolve()
+    }
+
+    pub fn display_tokens(&self) -> DisplayTokens {
+        DisplayTokens {
+            theme: self.presentation().theme,
+        }
+    }
+
+    pub fn set_presentation(&mut self, presentation: PresentationPreferences) {
+        self.state.presentation = presentation;
+        self.apply_presentation_classes();
+        self.sync_presentation_views();
+    }
+
+    fn sync_presentation_views(&mut self) {
+        self.presentation_revision += 1;
+        let revision = self.presentation_revision;
+        let tokens = self.display_tokens();
+        let accessibility = accessibility();
+        let labels = crate::locale::switch_state_labels();
+        for view in self
+            .bar_views
+            .iter_mut()
+            .chain(self.body_views.iter_mut())
+            .chain(self.dialog_views.iter_mut())
+        {
+            let model = view.model();
+            let tokens = tokens.clone();
+            let accessibility = accessibility.clone();
+            let labels = labels.clone();
+            match model {
+                luwe_sdk_controls::ControlModel::Switch(switch) => {
+                    let _ = view.update_switch(switch, tokens, accessibility, revision, labels);
+                }
+                other => {
+                    let _ = view.update(other, tokens, accessibility, revision);
+                }
+            }
+        }
+    }
+
+    pub fn apply_presentation_classes(&self) {
+        let resolved = self.presentation();
+        theme::apply_window_presentation(&self.window, resolved);
+        theme::apply_widget_presentation(&self.ui.root, resolved);
+        if let Some(window) = &self.dialog_window {
+            theme::apply_window_presentation(window, resolved);
+        }
+        if let Some(window) = &self.fixture_window {
+            theme::apply_window_presentation(window, resolved);
+        }
+        if let Some(popover) = &self.context_popover {
+            theme::apply_popover_presentation(popover, resolved);
+        }
+        if let Some(popover) = &self.auxiliary_popover {
+            theme::apply_popover_presentation(popover, resolved);
+        }
+    }
+
     pub fn window_title(&self) -> String {
         let name = self
             .state
@@ -1100,6 +2048,31 @@ impl App {
             return;
         };
         let entry = entry.clone();
+        self.open_with_apps_for(&entry);
+    }
+
+    pub fn open_with_apps_for_entry_id(&mut self, id: &EntryId) {
+        let Some(entry) = self
+            .state
+            .browse
+            .entries()
+            .iter()
+            .find(|entry| &entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let selection = self.state.browse.selection();
+        if selection.len() != 1 || !selection.contains(id) {
+            return;
+        }
+        if self.state.browse.location().local_path().is_none() || entry.kind != EntryKind::File {
+            return;
+        }
+        if !self.entry_still_matches(&entry) {
+            self.report_stale_target();
+            return;
+        }
         self.open_with_apps_for(&entry);
     }
 
@@ -2423,6 +3396,10 @@ impl App {
             .refresh(self.state.handoff_session.as_ref());
     }
 
+    pub fn handoff_refresh_list(&mut self) {
+        self.refresh();
+    }
+
     pub fn handoff_dismiss(&mut self) {
         self.state.handoff.dismiss_feedback();
         self.state.handoff_visible = false;
@@ -2900,17 +3877,23 @@ pub fn build_app(options: &UiOptions, application: Option<&Application>) -> Shar
         dialog_views: Vec::new(),
         dialog_window: None,
         dialog_kind: None,
+        fixture_window: None,
         jobs_window: None,
         context_popover: None,
         auxiliary_popover: None,
         menu_generation: 0,
         focus_after_render: None,
         exit_after_ms: options.exit_after_ms,
+        desktop_observer: None,
+        presentation_revision: 0,
     }));
 
     install_timers(&app);
     install_key_controller(&app);
     install_window_handlers(&app);
+    if options.observe_desktop {
+        install_desktop_observer(&app);
+    }
 
     {
         let initial = options
@@ -2921,6 +3904,12 @@ pub fn build_app(options: &UiOptions, application: Option<&Application>) -> Shar
         guard.navigate(Location::Local(LocalLocation::new(initial)), true);
         if let Some(demo) = &options.demo {
             render::apply_demo(&mut guard, demo);
+        }
+        guard.apply_presentation_classes();
+    }
+    if let Some(window) = app.borrow().fixture_window.clone() {
+        if let Some(application) = application {
+            window.set_application(Some(application));
         }
     }
     render::render_all(&app);
@@ -3120,10 +4109,40 @@ fn handle_key_pressed(
     glib::Propagation::Proceed
 }
 
+pub fn print_presentation() -> Result<(), String> {
+    gtk4::init().map_err(|error| error.to_string())?;
+    let observer = DesktopObserver::new().ok_or("no desktop observer")?;
+    let inputs = observer.inputs();
+    let preferences = observed_preferences(&inputs);
+    let resolved = preferences.resolve();
+    println!(
+        "source=desktop injected=false titlebar.blur={:?} popup.blur={:?} shadow={:?} \
+         outer_rounding={:?} titlebar.material_contrast={:?} popup.material_contrast={:?} \
+         composited={:?} theme={:?} reduced_transparency={:?} \
+         titlebar_opaque={} popup_opaque={} no_shadow={}",
+        preferences.titlebar.blur,
+        preferences.popup.blur,
+        preferences.shadow,
+        preferences.outer_rounding,
+        preferences.titlebar.material_contrast,
+        preferences.popup.material_contrast,
+        inputs.composited,
+        resolved.theme,
+        inputs.gsettings_reduced_transparency,
+        resolved.titlebar_opaque,
+        resolved.popup_opaque,
+        resolved.no_shadow,
+    );
+    Ok(())
+}
+
 pub fn run(options: UiOptions) {
-    let application = Application::builder()
-        .application_id("org.luwe.Files")
-        .build();
+    let builder = Application::builder().application_id("org.luwe.Files");
+    let application = if options.self_check {
+        builder.flags(gio::ApplicationFlags::NON_UNIQUE).build()
+    } else {
+        builder.build()
+    };
     let options_for_activate = options.clone();
     let keepalive: Rc<RefCell<Option<SharedApp>>> = Rc::new(RefCell::new(None));
     let keepalive_for_activate = Rc::clone(&keepalive);
@@ -3131,7 +4150,20 @@ pub fn run(options: UiOptions) {
         let options = options_for_activate.clone();
         let app = build_app(&options, Some(application));
         *keepalive_for_activate.borrow_mut() = Some(Rc::clone(&app));
-        app.borrow().window.present();
+        let fixture = app.borrow().fixture_window.clone();
+        if let Some(window) = fixture {
+            window.present();
+            if let Some(ms) = options.exit_after_ms {
+                let window = window.clone();
+                let application = application.clone();
+                glib::timeout_add_local_once(Duration::from_millis(ms), move || {
+                    window.close();
+                    application.quit();
+                });
+            }
+        } else {
+            app.borrow().window.present();
+        }
         let weak = Rc::downgrade(&app);
         if options.self_check {
             run_self_check(&weak);
@@ -3139,6 +4171,10 @@ pub fn run(options: UiOptions) {
     });
     let code = application.run_with_args(&["luwe-files"]);
     drop(keepalive);
+    if options.self_check {
+        eprintln!("self-check failed: application exited before checks completed");
+        std::process::exit(1);
+    }
     std::process::exit(code.into());
 }
 
@@ -3297,5 +4333,1003 @@ mod tests {
         drop(second_sender);
         active.poll(&mut jobs);
         assert_eq!(jobs[0].error.as_deref(), Some("original receiver"));
+    }
+
+    fn all_available() -> PresentationPreferences {
+        PresentationPreferences {
+            titlebar: SurfaceCapabilities::available(),
+            popup: SurfaceCapabilities::available(),
+            shadow: Capability::Available,
+            outer_rounding: Capability::Available,
+            ..PresentationPreferences::default()
+        }
+    }
+
+    #[test]
+    fn presentation_preferences_resolve_material_and_frame_fallbacks() {
+        let unknown = PresentationPreferences::default().resolve();
+        assert_eq!(
+            unknown,
+            Presentation {
+                theme: Theme::Light,
+                high_contrast: false,
+                titlebar_opaque: false,
+                popup_opaque: false,
+                no_shadow: false,
+                outer_square: false,
+                titlebar_material: false,
+                popup_material: false,
+            },
+            "unknown capabilities must not force fallbacks or enable material"
+        );
+
+        let available = all_available().resolve();
+        assert!(!available.titlebar_opaque && !available.popup_opaque);
+        assert!(!available.no_shadow && !available.outer_square);
+        assert!(available.titlebar_material && available.popup_material);
+
+        let dark = PresentationPreferences {
+            theme: ThemePreference::Dark,
+            ..all_available()
+        }
+        .resolve();
+        assert_eq!(dark.theme, Theme::Dark);
+        assert!(!dark.titlebar_opaque && !dark.popup_opaque);
+        assert!(dark.titlebar_material && dark.popup_material);
+
+        let high_contrast = PresentationPreferences {
+            theme: ThemePreference::Dark,
+            high_contrast: true,
+            ..all_available()
+        }
+        .resolve();
+        assert_eq!(high_contrast.theme, Theme::HighContrast);
+        assert!(high_contrast.high_contrast);
+        assert!(high_contrast.titlebar_opaque && high_contrast.popup_opaque);
+        assert!(high_contrast.no_shadow);
+        assert!(!high_contrast.titlebar_material && !high_contrast.popup_material);
+
+        for flag in ["reduced_transparency", "no_compositing"] {
+            let mut preferences = all_available();
+            match flag {
+                "reduced_transparency" => preferences.reduced_transparency = true,
+                _ => preferences.no_compositing = true,
+            }
+            let resolved = preferences.resolve();
+            assert!(
+                resolved.titlebar_opaque && resolved.popup_opaque && resolved.no_shadow,
+                "{flag} must require opaque surfaces without shadows"
+            );
+            assert!(!resolved.titlebar_material && !resolved.popup_material);
+        }
+
+        let mut no_blur = all_available();
+        no_blur.titlebar.blur = Capability::Unavailable;
+        no_blur.popup.blur = Capability::Unavailable;
+        let no_blur = no_blur.resolve();
+        assert!(no_blur.titlebar_opaque && no_blur.popup_opaque);
+        assert!(
+            !no_blur.no_shadow,
+            "missing blur alone must not disable an available shadow"
+        );
+        assert!(!no_blur.titlebar_material && !no_blur.popup_material);
+
+        let no_shadow = PresentationPreferences {
+            shadow: Capability::Unavailable,
+            ..all_available()
+        }
+        .resolve();
+        assert!(no_shadow.no_shadow);
+        assert!(!no_shadow.titlebar_opaque && !no_shadow.popup_opaque);
+        assert!(
+            no_shadow.titlebar_material && no_shadow.popup_material,
+            "missing shadow alone must keep available material"
+        );
+
+        let low_contrast_material = PresentationPreferences {
+            titlebar: SurfaceCapabilities {
+                material_contrast: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            popup: SurfaceCapabilities {
+                material_contrast: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..all_available()
+        }
+        .resolve();
+        assert!(low_contrast_material.titlebar_opaque && low_contrast_material.popup_opaque);
+        assert!(
+            !low_contrast_material.no_shadow,
+            "low-contrast material falls back to solids without forcing shadow removal"
+        );
+
+        let square_frame = PresentationPreferences {
+            outer_rounding: Capability::Unavailable,
+            ..all_available()
+        }
+        .resolve();
+        assert!(square_frame.outer_square);
+        assert!(!square_frame.titlebar_opaque && !square_frame.popup_opaque);
+        assert!(!square_frame.no_shadow);
+        assert!(
+            square_frame.titlebar_material && square_frame.popup_material,
+            "missing outer rounding alone must keep available material"
+        );
+
+        let titlebar_blur_off = PresentationPreferences {
+            titlebar: SurfaceCapabilities {
+                blur: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..all_available()
+        }
+        .resolve();
+        assert!(titlebar_blur_off.titlebar_opaque && !titlebar_blur_off.titlebar_material);
+        assert!(!titlebar_blur_off.popup_opaque && titlebar_blur_off.popup_material);
+
+        let popup_blur_off = PresentationPreferences {
+            popup: SurfaceCapabilities {
+                blur: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..all_available()
+        }
+        .resolve();
+        assert!(!popup_blur_off.titlebar_opaque && popup_blur_off.titlebar_material);
+        assert!(popup_blur_off.popup_opaque && !popup_blur_off.popup_material);
+
+        let titlebar_contrast_off = PresentationPreferences {
+            titlebar: SurfaceCapabilities {
+                material_contrast: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..all_available()
+        }
+        .resolve();
+        assert!(titlebar_contrast_off.titlebar_opaque);
+        assert!(!titlebar_contrast_off.popup_opaque && titlebar_contrast_off.popup_material);
+
+        let popup_contrast_off = PresentationPreferences {
+            popup: SurfaceCapabilities {
+                material_contrast: Capability::Unavailable,
+                ..SurfaceCapabilities::available()
+            },
+            ..all_available()
+        }
+        .resolve();
+        assert!(!popup_contrast_off.titlebar_opaque && popup_contrast_off.titlebar_material);
+        assert!(popup_contrast_off.popup_opaque);
+
+        let mut limited = all_available();
+        limited.theme = ThemePreference::Dark;
+        limited.high_contrast = true;
+        limited.reduced_transparency = true;
+        limited.no_compositing = true;
+        limited.titlebar.blur = Capability::Unavailable;
+        limited.popup.blur = Capability::Unavailable;
+        limited.shadow = Capability::Unavailable;
+        limited.outer_rounding = Capability::Unavailable;
+        let limited = limited.resolve();
+        assert!(limited.titlebar_opaque && limited.popup_opaque);
+        assert!(limited.no_shadow && limited.outer_square);
+        assert!(!limited.titlebar_material && !limited.popup_material);
+
+        let restored = all_available().resolve();
+        assert_eq!(
+            restored, available,
+            "withdrawing presentation limits must restore the original token values"
+        );
+    }
+
+    #[test]
+    fn material_acquisition_follows_the_presented_surface() {
+        let available = all_available();
+        let unknown = PresentationPreferences::default();
+
+        assert!(
+            !available.resolve_material(MaterialSurface::Titlebar, MaterialState::default()),
+            "an unselected solid surface must not start material"
+        );
+        assert!(
+            available.resolve_material(
+                MaterialSurface::Titlebar,
+                MaterialState {
+                    selected: true,
+                    present: false,
+                    contrast_verified: true,
+                }
+            ),
+            "selected material must restore when blur and contrast are both readable and true"
+        );
+        assert!(
+            unknown.resolve_material(
+                MaterialSurface::Titlebar,
+                MaterialState {
+                    selected: true,
+                    present: true,
+                    contrast_verified: true,
+                }
+            ),
+            "already-present material must survive all-true to all-unknown while contrast still applies"
+        );
+        assert!(
+            !unknown.resolve_material(
+                MaterialSurface::Popup,
+                MaterialState {
+                    selected: true,
+                    present: true,
+                    contrast_verified: false,
+                }
+            ),
+            "unconfirmed contrast must fall back to a solid surface"
+        );
+        assert!(
+            !unknown.resolve_material(
+                MaterialSurface::Popup,
+                MaterialState {
+                    selected: false,
+                    present: false,
+                    contrast_verified: true,
+                }
+            ),
+            "a solid surface must stay solid through true to unknown"
+        );
+
+        for surface in [MaterialSurface::Titlebar, MaterialSurface::Popup] {
+            let mut state = MaterialState {
+                selected: true,
+                present: true,
+                contrast_verified: true,
+            };
+            assert!(available.resolve_material(surface, state));
+            let mut blur_false = available;
+            match surface {
+                MaterialSurface::Titlebar => blur_false.titlebar.blur = Capability::Unavailable,
+                MaterialSurface::Popup => blur_false.popup.blur = Capability::Unavailable,
+            }
+            assert!(!blur_false.resolve_material(surface, state));
+            state.present = false;
+            let mut blur_unknown = available;
+            match surface {
+                MaterialSurface::Titlebar => blur_unknown.titlebar.blur = Capability::Unknown,
+                MaterialSurface::Popup => blur_unknown.popup.blur = Capability::Unknown,
+            }
+            assert!(
+                !blur_unknown.resolve_material(surface, state),
+                "false to unknown must stay solid"
+            );
+            assert!(
+                available.resolve_material(surface, state),
+                "true after unknown must restore the selected material"
+            );
+        }
+
+        let present = MaterialState {
+            selected: true,
+            present: true,
+            contrast_verified: true,
+        };
+        let mut titlebar_blur_off = available;
+        titlebar_blur_off.titlebar.blur = Capability::Unavailable;
+        assert!(
+            !titlebar_blur_off.resolve_material(MaterialSurface::Titlebar, present)
+                && titlebar_blur_off.resolve_material(MaterialSurface::Popup, present),
+            "only the affected titlebar surface must fall back"
+        );
+        let mut popup_blur_off = available;
+        popup_blur_off.popup.blur = Capability::Unavailable;
+        assert!(
+            popup_blur_off.resolve_material(MaterialSurface::Titlebar, present)
+                && !popup_blur_off.resolve_material(MaterialSurface::Popup, present),
+            "swapping the affected surface must swap the material fallback"
+        );
+        let mut titlebar_contrast_off = available;
+        titlebar_contrast_off.titlebar.material_contrast = Capability::Unavailable;
+        assert!(
+            !titlebar_contrast_off.resolve_material(MaterialSurface::Titlebar, present)
+                && titlebar_contrast_off.resolve_material(MaterialSurface::Popup, present),
+            "titlebar material contrast failure must not clear the popup material"
+        );
+        let mut popup_contrast_off = available;
+        popup_contrast_off.popup.material_contrast = Capability::Unavailable;
+        assert!(
+            popup_contrast_off.resolve_material(MaterialSurface::Titlebar, present)
+                && !popup_contrast_off.resolve_material(MaterialSurface::Popup, present),
+            "popup material contrast failure must not clear the titlebar material"
+        );
+
+        for forced in [
+            PresentationPreferences {
+                high_contrast: true,
+                ..all_available()
+            },
+            PresentationPreferences {
+                reduced_transparency: true,
+                ..all_available()
+            },
+            PresentationPreferences {
+                no_compositing: true,
+                ..all_available()
+            },
+        ] {
+            assert!(!forced.resolve_material(
+                MaterialSurface::Titlebar,
+                MaterialState {
+                    selected: true,
+                    present: true,
+                    contrast_verified: true,
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn observed_desktop_signals_map_to_presentation_preferences() {
+        let neutral = observed_preferences(&DesktopObservationInputs::default());
+        assert_eq!(neutral, PresentationPreferences::default());
+        assert_eq!(neutral.theme, ThemePreference::Light);
+        let neutral_resolved = neutral.resolve();
+        assert!(!neutral_resolved.titlebar_opaque && !neutral_resolved.popup_opaque);
+        assert!(!neutral_resolved.no_shadow && !neutral_resolved.outer_square);
+        assert!(!neutral_resolved.titlebar_material && !neutral_resolved.popup_material);
+
+        let dark = observed_preferences(&DesktopObservationInputs {
+            gsettings_color_scheme: Some("prefer-dark".to_string()),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(dark.theme, ThemePreference::Dark);
+
+        let gtk_dark = observed_preferences(&DesktopObservationInputs {
+            gtk_color_scheme: Some(GtkColorScheme::Dark),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(gtk_dark.theme, ThemePreference::Dark);
+
+        let gtk_light = observed_preferences(&DesktopObservationInputs {
+            gtk_color_scheme: Some(GtkColorScheme::Light),
+            gtk_theme_name: Some("Adwaita-dark".to_string()),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(gtk_light.theme, ThemePreference::Light);
+
+        let gtk_unsupported = observed_preferences(&DesktopObservationInputs {
+            gtk_color_scheme: Some(GtkColorScheme::Unsupported),
+            prefer_dark_theme: Some(true),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(gtk_unsupported.theme, ThemePreference::Dark);
+
+        let prefer_dark = observed_preferences(&DesktopObservationInputs {
+            prefer_dark_theme: Some(true),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(prefer_dark.theme, ThemePreference::Dark);
+
+        let theme_dark = observed_preferences(&DesktopObservationInputs {
+            gtk_theme_name: Some("Adwaita-dark".to_string()),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(theme_dark.theme, ThemePreference::Dark);
+
+        let gsettings_light_wins_over_gtk_dark = observed_preferences(&DesktopObservationInputs {
+            gsettings_color_scheme: Some("prefer-light".to_string()),
+            gtk_color_scheme: Some(GtkColorScheme::Dark),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(
+            gsettings_light_wins_over_gtk_dark.theme,
+            ThemePreference::Light
+        );
+
+        for high_contrast_input in [
+            DesktopObservationInputs {
+                gsettings_high_contrast: Some(true),
+                ..DesktopObservationInputs::default()
+            },
+            DesktopObservationInputs {
+                gtk_contrast: Some(GtkContrast::More),
+                ..DesktopObservationInputs::default()
+            },
+            DesktopObservationInputs {
+                gtk_theme_name: Some("HighContrast".to_string()),
+                ..DesktopObservationInputs::default()
+            },
+        ] {
+            let preferences = observed_preferences(&high_contrast_input);
+            assert!(preferences.high_contrast);
+            assert_eq!(preferences.resolve().theme, Theme::HighContrast);
+        }
+
+        for no_high_contrast in [
+            GtkContrast::Unsupported,
+            GtkContrast::NoPreference,
+            GtkContrast::Less,
+        ] {
+            let preferences = observed_preferences(&DesktopObservationInputs {
+                gtk_contrast: Some(no_high_contrast),
+                ..DesktopObservationInputs::default()
+            });
+            assert!(!preferences.high_contrast);
+        }
+
+        let no_compositor = observed_preferences(&DesktopObservationInputs {
+            composited: Some(false),
+            ..DesktopObservationInputs::default()
+        });
+        assert!(no_compositor.no_compositing);
+        assert!(no_compositor.resolve().titlebar_opaque);
+        assert!(no_compositor.resolve().no_shadow);
+
+        let no_blur = observed_preferences(&DesktopObservationInputs {
+            blur_available: Some(false),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(no_blur.titlebar.blur, Capability::Unavailable);
+        assert_eq!(no_blur.popup.blur, Capability::Unavailable);
+        assert!(no_blur.resolve().titlebar_opaque && no_blur.resolve().popup_opaque);
+        assert!(!no_blur.resolve().no_shadow);
+        assert!(!no_blur.no_compositing);
+        assert!(!no_blur.resolve().titlebar_material);
+
+        let composited_rgba_does_not_disable_blur =
+            observed_preferences(&DesktopObservationInputs {
+                composited: Some(true),
+                ..DesktopObservationInputs::default()
+            });
+        assert_eq!(
+            composited_rgba_does_not_disable_blur.titlebar.blur,
+            Capability::Unknown
+        );
+        assert!(
+            !composited_rgba_does_not_disable_blur
+                .resolve()
+                .titlebar_opaque
+        );
+        assert!(
+            !composited_rgba_does_not_disable_blur
+                .resolve()
+                .titlebar_material
+        );
+
+        let blur_and_contrast_available = observed_preferences(&DesktopObservationInputs {
+            blur_available: Some(true),
+            material_contrast_sufficient: Some(true),
+            shadow_available: Some(true),
+            outer_rounding_available: Some(true),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(blur_and_contrast_available, all_available());
+        assert!(blur_and_contrast_available.resolve().titlebar_material);
+        assert!(blur_and_contrast_available.resolve().popup_material);
+
+        let blur_available_contrast_unknown = observed_preferences(&DesktopObservationInputs {
+            blur_available: Some(true),
+            ..DesktopObservationInputs::default()
+        });
+        assert!(
+            !blur_available_contrast_unknown.resolve().titlebar_material,
+            "unknown material contrast must not enable material"
+        );
+
+        let no_shadow = observed_preferences(&DesktopObservationInputs {
+            shadow_available: Some(false),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(no_shadow.shadow, Capability::Unavailable);
+        assert!(no_shadow.resolve().no_shadow);
+        assert!(!no_shadow.resolve().titlebar_opaque);
+
+        let no_outer_rounding = observed_preferences(&DesktopObservationInputs {
+            outer_rounding_available: Some(false),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(no_outer_rounding.outer_rounding, Capability::Unavailable);
+        assert!(no_outer_rounding.resolve().outer_square);
+
+        let insufficient_material = observed_preferences(&DesktopObservationInputs {
+            material_contrast_sufficient: Some(false),
+            ..DesktopObservationInputs::default()
+        });
+        assert_eq!(
+            insufficient_material.titlebar.material_contrast,
+            Capability::Unavailable
+        );
+        assert!(insufficient_material.resolve().titlebar_opaque);
+        assert!(insufficient_material.resolve().popup_opaque);
+        assert!(!insufficient_material.resolve().no_shadow);
+    }
+
+    #[test]
+    fn gtk_interface_enum_values_map_to_known_variants() {
+        assert_eq!(color_scheme_from_raw(0), GtkColorScheme::Unsupported);
+        assert_eq!(color_scheme_from_raw(1), GtkColorScheme::Default);
+        assert_eq!(color_scheme_from_raw(2), GtkColorScheme::Dark);
+        assert_eq!(color_scheme_from_raw(3), GtkColorScheme::Light);
+        assert_eq!(color_scheme_from_raw(99), GtkColorScheme::Default);
+        assert_eq!(contrast_from_raw(0), GtkContrast::Unsupported);
+        assert_eq!(contrast_from_raw(1), GtkContrast::NoPreference);
+        assert_eq!(contrast_from_raw(2), GtkContrast::More);
+        assert_eq!(contrast_from_raw(3), GtkContrast::Less);
+        assert_eq!(contrast_from_raw(99), GtkContrast::NoPreference);
+    }
+
+    fn ordinary_palette_colors() -> ResolvedPaletteColors {
+        ResolvedPaletteColors {
+            frame: "#F6F5F4".into(),
+            base: "#FFFFFF".into(),
+            text: "#2E3436".into(),
+            selected_bg: "#3584E4".into(),
+            selected_fg: "#FFFFFF".into(),
+        }
+    }
+
+    fn high_contrast_palette_colors() -> ResolvedPaletteColors {
+        ResolvedPaletteColors {
+            frame: "#FDFDFC".into(),
+            base: "#FFFFFF".into(),
+            text: "#272C2E".into(),
+            selected_bg: "#1B6ACB".into(),
+            selected_fg: "#FFFFFF".into(),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PaletteSource {
+        Host,
+        Application,
+    }
+
+    struct FakePaletteEnvironment {
+        contrast_property: PropertyState,
+        theme_name_property: PropertyState,
+        host_contrast: Option<i32>,
+        host_theme_name: Option<String>,
+        contrast: Option<i32>,
+        theme_name: Option<String>,
+        contrast_source: PaletteSource,
+        theme_name_source: PaletteSource,
+        colors: ResolvedPaletteColors,
+        honor_contrast_write: bool,
+        honor_theme_name_write: bool,
+        fallback_installed: bool,
+        fallback_install_count: usize,
+        writes: Vec<String>,
+    }
+
+    impl FakePaletteEnvironment {
+        fn new(contrast_property: PropertyState, theme_name_property: PropertyState) -> Self {
+            Self {
+                contrast_property,
+                theme_name_property,
+                host_contrast: Some(gtk_contrast_raw(GtkContrast::Unsupported)),
+                host_theme_name: Some("Adwaita".into()),
+                contrast: Some(gtk_contrast_raw(GtkContrast::Unsupported)),
+                theme_name: Some("Adwaita".into()),
+                contrast_source: PaletteSource::Host,
+                theme_name_source: PaletteSource::Host,
+                colors: ordinary_palette_colors(),
+                honor_contrast_write: true,
+                honor_theme_name_write: true,
+                fallback_installed: false,
+                fallback_install_count: 0,
+                writes: Vec::new(),
+            }
+        }
+
+        fn refresh_colors(&mut self) {
+            let contrast_more = self.contrast == Some(gtk_contrast_raw(GtkContrast::More));
+            let theme_high_contrast = self
+                .theme_name
+                .as_deref()
+                .is_some_and(theme_name_is_high_contrast);
+            self.colors = if contrast_more || theme_high_contrast {
+                high_contrast_palette_colors()
+            } else {
+                ordinary_palette_colors()
+            };
+        }
+
+        fn host_update_contrast(&mut self, raw: i32) -> bool {
+            if self.contrast_source != PaletteSource::Host {
+                return false;
+            }
+            self.host_contrast = Some(raw);
+            self.contrast = Some(raw);
+            self.refresh_colors();
+            true
+        }
+
+        fn host_update_theme_name(&mut self, name: &str) -> bool {
+            if self.theme_name_source != PaletteSource::Host {
+                return false;
+            }
+            self.host_theme_name = Some(name.to_string());
+            self.theme_name = Some(name.to_string());
+            self.refresh_colors();
+            true
+        }
+
+        fn host_state(&self) -> GtkPaletteState {
+            GtkPaletteState {
+                host_theme_name: self.host_theme_name.clone(),
+                host_contrast: self.host_contrast,
+                ..GtkPaletteState::default()
+            }
+        }
+    }
+
+    impl PaletteEnvironment for FakePaletteEnvironment {
+        fn contrast_property(&self) -> PropertyState {
+            self.contrast_property
+        }
+
+        fn theme_name_property(&self) -> PropertyState {
+            self.theme_name_property
+        }
+
+        fn read_contrast(&self) -> Option<i32> {
+            self.contrast
+        }
+
+        fn read_theme_name(&self) -> Option<String> {
+            self.theme_name.clone()
+        }
+
+        fn write_contrast(&mut self, raw: i32) {
+            self.writes.push(format!("contrast:{raw}"));
+            if self.honor_contrast_write {
+                self.contrast = Some(raw);
+                self.contrast_source = PaletteSource::Application;
+                self.refresh_colors();
+            }
+        }
+
+        fn write_theme_name(&mut self, name: &str) {
+            self.writes.push(format!("theme:{name}"));
+            if self.honor_theme_name_write {
+                self.theme_name = Some(name.to_string());
+                self.theme_name_source = PaletteSource::Application;
+                self.refresh_colors();
+            }
+        }
+
+        fn reset_contrast(&mut self) {
+            self.writes.push("reset:contrast".into());
+            self.contrast_source = PaletteSource::Host;
+            self.contrast = self.host_contrast;
+            self.refresh_colors();
+        }
+
+        fn reset_theme_name(&mut self) {
+            self.writes.push("reset:theme".into());
+            self.theme_name_source = PaletteSource::Host;
+            self.theme_name = self.host_theme_name.clone();
+            self.refresh_colors();
+        }
+
+        fn resolve_palette(&mut self) -> Option<ResolvedPaletteColors> {
+            Some(self.colors.clone())
+        }
+
+        fn install_named_color_fallback(&mut self, _state: &mut GtkPaletteState) -> bool {
+            self.fallback_install_count += 1;
+            if !self.fallback_installed {
+                self.fallback_installed = true;
+                self.colors = high_contrast_palette_colors();
+            }
+            true
+        }
+
+        fn remove_named_color_fallback(&mut self, _state: &mut GtkPaletteState) {
+            if self.fallback_installed {
+                self.fallback_installed = false;
+                self.refresh_colors();
+            }
+        }
+    }
+
+    #[test]
+    fn palette_property_state_distinguishes_absent_and_unwritable_hosts() {
+        assert_eq!(classify_property(false, false), PropertyState::Absent);
+        assert_eq!(
+            classify_property(true, false),
+            PropertyState::PresentUnwritable
+        );
+        assert_eq!(
+            classify_property(true, true),
+            PropertyState::PresentWritable
+        );
+
+        let mut absent =
+            FakePaletteEnvironment::new(PropertyState::Absent, PropertyState::PresentWritable);
+        let mut state = absent.host_state();
+        assert_eq!(
+            sync_high_contrast_palette(&mut absent, &mut state, true),
+            HighContrastOutcome::SystemThemeName
+        );
+        assert_eq!(absent.writes, vec!["theme:HighContrast"]);
+        assert!(!absent.fallback_installed);
+        assert!(absent.colors.meets_high_contrast());
+
+        let mut unwritable = FakePaletteEnvironment::new(
+            PropertyState::PresentUnwritable,
+            PropertyState::PresentWritable,
+        );
+        unwritable.honor_theme_name_write = false;
+        let mut state = unwritable.host_state();
+        assert_eq!(
+            sync_high_contrast_palette(&mut unwritable, &mut state, true),
+            HighContrastOutcome::NamedColorFallback
+        );
+        assert_eq!(unwritable.writes, vec!["theme:HighContrast"]);
+        assert!(!unwritable
+            .writes
+            .iter()
+            .any(|write| write.starts_with("contrast:")));
+        assert!(unwritable.fallback_installed);
+        assert!(unwritable.colors.meets_high_contrast());
+    }
+
+    #[test]
+    fn high_contrast_palette_verifies_resolution_and_restores_on_withdrawal() {
+        let mut writable = FakePaletteEnvironment::new(
+            PropertyState::PresentWritable,
+            PropertyState::PresentWritable,
+        );
+        let mut state = writable.host_state();
+        assert_eq!(
+            sync_high_contrast_palette(&mut writable, &mut state, true),
+            HighContrastOutcome::SystemContrastProperty
+        );
+        assert_eq!(writable.writes, vec!["contrast:2"]);
+        assert!(!writable.fallback_installed);
+        assert!(writable.colors.meets_high_contrast());
+        assert_eq!(
+            sync_high_contrast_palette(&mut writable, &mut state, true),
+            HighContrastOutcome::SystemContrastProperty
+        );
+        assert_eq!(writable.writes, vec!["contrast:2"]);
+
+        let mut contrast_dropped = FakePaletteEnvironment::new(
+            PropertyState::PresentWritable,
+            PropertyState::PresentWritable,
+        );
+        contrast_dropped.honor_contrast_write = false;
+        let mut state = contrast_dropped.host_state();
+        assert_eq!(
+            sync_high_contrast_palette(&mut contrast_dropped, &mut state, true),
+            HighContrastOutcome::SystemThemeName
+        );
+        assert_eq!(
+            contrast_dropped.writes,
+            vec!["contrast:2", "theme:HighContrast"]
+        );
+        assert!(!contrast_dropped.fallback_installed);
+        assert!(contrast_dropped.colors.meets_high_contrast());
+
+        let mut ignored = FakePaletteEnvironment::new(
+            PropertyState::PresentWritable,
+            PropertyState::PresentWritable,
+        );
+        ignored.honor_contrast_write = false;
+        ignored.honor_theme_name_write = false;
+        let mut state = ignored.host_state();
+        assert_eq!(
+            sync_high_contrast_palette(&mut ignored, &mut state, true),
+            HighContrastOutcome::NamedColorFallback
+        );
+        assert_eq!(ignored.writes, vec!["contrast:2", "theme:HighContrast"]);
+        assert!(ignored.fallback_installed);
+        assert!(ignored.colors.meets_high_contrast());
+        assert_eq!(ignored.fallback_install_count, 1);
+
+        assert_eq!(
+            sync_high_contrast_palette(&mut ignored, &mut state, true),
+            HighContrastOutcome::NamedColorFallback
+        );
+        assert!(ignored.fallback_installed);
+        assert!(ignored.colors.meets_high_contrast());
+
+        assert_eq!(
+            sync_high_contrast_palette(&mut ignored, &mut state, false),
+            HighContrastOutcome::NotNeeded
+        );
+        assert!(!ignored.fallback_installed);
+        assert_eq!(
+            ignored.contrast,
+            Some(gtk_contrast_raw(GtkContrast::Unsupported))
+        );
+        assert_eq!(ignored.theme_name.as_deref(), Some("Adwaita"));
+        assert!(!ignored.colors.meets_high_contrast());
+    }
+
+    #[test]
+    fn withdrawing_high_contrast_releases_the_application_palette_override() {
+        let mut env = FakePaletteEnvironment::new(
+            PropertyState::PresentWritable,
+            PropertyState::PresentWritable,
+        );
+        let mut state = env.host_state();
+        assert_eq!(
+            sync_high_contrast_palette(&mut env, &mut state, true),
+            HighContrastOutcome::SystemContrastProperty
+        );
+        assert_eq!(env.contrast_source, PaletteSource::Application);
+        assert!(env.colors.meets_high_contrast());
+
+        assert_eq!(
+            sync_high_contrast_palette(&mut env, &mut state, false),
+            HighContrastOutcome::NotNeeded
+        );
+        assert!(state.applied_contrast.is_none());
+        assert_eq!(
+            env.writes.last().map(String::as_str),
+            Some("reset:contrast")
+        );
+        assert!(!env.colors.meets_high_contrast());
+
+        env.host_update_contrast(gtk_contrast_raw(GtkContrast::Less));
+        assert_eq!(
+            env.read_contrast(),
+            Some(gtk_contrast_raw(GtkContrast::Less)),
+            "withdrawing high contrast must release the application override so a host contrast change is observed"
+        );
+        assert_eq!(env.contrast_source, PaletteSource::Host);
+        let colors = env.resolve_palette().expect("resolved palette");
+        assert_eq!(colors.selected_bg, "#3584E4");
+        assert!(
+            !colors.meets_high_contrast(),
+            "the same window must re-resolve the host palette after withdrawal"
+        );
+    }
+
+    #[test]
+    fn withdrawing_high_contrast_releases_the_theme_name_override() {
+        let mut env = FakePaletteEnvironment::new(
+            PropertyState::PresentWritable,
+            PropertyState::PresentWritable,
+        );
+        env.honor_contrast_write = false;
+        let mut state = env.host_state();
+        assert_eq!(
+            sync_high_contrast_palette(&mut env, &mut state, true),
+            HighContrastOutcome::SystemThemeName
+        );
+        assert_eq!(env.theme_name_source, PaletteSource::Application);
+
+        assert_eq!(
+            sync_high_contrast_palette(&mut env, &mut state, false),
+            HighContrastOutcome::NotNeeded
+        );
+        assert!(state.applied_theme_name.is_none());
+        assert_eq!(env.writes.last().map(String::as_str), Some("reset:theme"));
+
+        env.host_update_theme_name("Adwaita-dark");
+        assert_eq!(
+            env.read_theme_name().as_deref(),
+            Some("Adwaita-dark"),
+            "withdrawing high contrast must release the theme-name override so a host theme change is observed"
+        );
+        assert_eq!(env.theme_name_source, PaletteSource::Host);
+    }
+
+    fn pump_palette_reload() {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                let _ = context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn palette_sentinels(
+        host_contrast: Option<i32>,
+        host_theme: Option<&str>,
+    ) -> (i32, &'static str) {
+        let contrast = if host_contrast == Some(gtk_contrast_raw(GtkContrast::Less)) {
+            gtk_contrast_raw(GtkContrast::More)
+        } else {
+            gtk_contrast_raw(GtkContrast::Less)
+        };
+        let theme = if host_theme == Some("Adwaita-dark") {
+            "Adwaita"
+        } else {
+            "Adwaita-dark"
+        };
+        (contrast, theme)
+    }
+
+    #[gtk4::test]
+    fn withdrawing_high_contrast_resets_the_gtk_palette_source() {
+        let settings = gtk4::Settings::default().expect("default GTK settings");
+        settings.reset_property("gtk-interface-contrast");
+        settings.reset_property("gtk-theme-name");
+        pump_palette_reload();
+        let host_contrast = gtk_enum_property(&settings, "gtk-interface-contrast");
+        let host_theme = gtk_string_property(&settings, "gtk-theme-name");
+        assert_eq!(
+            gtk_property_state(&settings, "gtk-interface-contrast"),
+            PropertyState::PresentWritable,
+            "this check requires GTK's writable contrast property"
+        );
+        let mut state = GtkPaletteState::read(Some(&settings));
+        assert_eq!(
+            sync_gtk_high_contrast_palette(&settings, &mut state, true),
+            HighContrastOutcome::SystemContrastProperty
+        );
+        pump_palette_reload();
+        assert_eq!(
+            gtk_enum_property(&settings, "gtk-interface-contrast"),
+            Some(gtk_contrast_raw(GtkContrast::More))
+        );
+
+        let notified = Rc::new(std::cell::Cell::new(0usize));
+        let counter = notified.clone();
+        let handler = settings.connect_notify_local(Some("gtk-interface-contrast"), move |_, _| {
+            counter.set(counter.get() + 1)
+        });
+        assert_eq!(
+            sync_gtk_high_contrast_palette(&settings, &mut state, false),
+            HighContrastOutcome::NotNeeded
+        );
+        pump_palette_reload();
+        settings.disconnect(handler);
+        assert!(state.applied_contrast.is_none());
+        assert_ne!(
+            gtk_enum_property(&settings, "gtk-interface-contrast"),
+            Some(gtk_contrast_raw(GtkContrast::More)),
+            "withdrawing high contrast must clear the application palette source so GTK resolves the host value"
+        );
+        assert!(
+            notified.get() > 0,
+            "resetting the palette source must notify the same window"
+        );
+        let mut env = GtkPaletteEnvironment::new(&settings);
+        let colors = env.resolve_palette().expect("resolved palette");
+        assert!(
+            !colors.meets_high_contrast(),
+            "the window must re-resolve the ordinary palette after the override is released"
+        );
+
+        // Leave application sentinels behind and verify cleanup resets both
+        // properties to the host source, notifying the same process.
+        let (sentinel_contrast, sentinel_theme) =
+            palette_sentinels(host_contrast, host_theme.as_deref());
+        set_gtk_enum_property(&settings, "gtk-interface-contrast", sentinel_contrast);
+        settings.set_property("gtk-theme-name", sentinel_theme);
+        pump_palette_reload();
+        let contrast_notifies = Rc::new(std::cell::Cell::new(0usize));
+        let theme_notifies = Rc::new(std::cell::Cell::new(0usize));
+        let contrast_counter = contrast_notifies.clone();
+        let theme_counter = theme_notifies.clone();
+        let contrast_handler = settings
+            .connect_notify_local(Some("gtk-interface-contrast"), move |_, _| {
+                contrast_counter.set(contrast_counter.get() + 1)
+            });
+        let theme_handler = settings.connect_notify_local(Some("gtk-theme-name"), move |_, _| {
+            theme_counter.set(theme_counter.get() + 1)
+        });
+        settings.reset_property("gtk-interface-contrast");
+        settings.reset_property("gtk-theme-name");
+        pump_palette_reload();
+        settings.disconnect(contrast_handler);
+        settings.disconnect(theme_handler);
+        assert!(
+            contrast_notifies.get() > 0 && theme_notifies.get() > 0,
+            "released palette properties must still notify the same window"
+        );
+        assert_eq!(
+            gtk_enum_property(&settings, "gtk-interface-contrast"),
+            host_contrast,
+            "cleanup must leave the palette at the host contrast value"
+        );
+        assert_eq!(
+            gtk_string_property(&settings, "gtk-theme-name"),
+            host_theme,
+            "cleanup must leave the palette at the host theme name"
+        );
     }
 }

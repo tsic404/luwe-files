@@ -7,8 +7,9 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    AccessibleRole, Align, Box as GtkBox, DragSource, DropTarget, EventControllerKey, GestureClick,
-    Grid, Image, Label, Orientation, PropagationPhase, ScrolledWindow,
+    AccessibleRole, Align, Box as GtkBox, Button as GtkButton, DragSource, DropTarget,
+    EventControllerKey, GestureClick, Grid, Image, Label, Orientation, PropagationPhase,
+    ScrolledWindow,
 };
 
 use crate::entry::{format_modified, format_size_optional, Entry, EntryId};
@@ -56,7 +57,9 @@ pub fn build_collection(shared: &SharedApp, app: &App) -> gtk4::Widget {
     let entries = app.state.browse.entries();
     let selection = app.state.browse.selection();
     let focus = selection.focus();
+    let selection_len = selection.len();
     let is_local = app.state.browse.location().local_path().is_some();
+    let menu_owns_focus = app.state.context_menu.is_some();
 
     let scroller = ScrolledWindow::new();
     scroller.set_vexpand(true);
@@ -74,7 +77,8 @@ pub fn build_collection(shared: &SharedApp, app: &App) -> gtk4::Widget {
             ));
             for entry in entries {
                 let is_selected = selection.contains(&entry.id);
-                let is_focused = focus.is_some_and(|focused| focused == &entry.id);
+                let is_focused =
+                    !menu_owns_focus && focus.is_some_and(|focused| focused == &entry.id);
                 content.append(&build_list_row(
                     shared,
                     app,
@@ -82,6 +86,7 @@ pub fn build_collection(shared: &SharedApp, app: &App) -> gtk4::Widget {
                     is_selected,
                     is_focused,
                     is_local,
+                    selection_len,
                 ));
             }
         }
@@ -94,7 +99,8 @@ pub fn build_collection(shared: &SharedApp, app: &App) -> gtk4::Widget {
             let columns = if app.state.narrow { 2 } else { 4 };
             for (index, entry) in entries.iter().enumerate() {
                 let is_selected = selection.contains(&entry.id);
-                let is_focused = focus.is_some_and(|focused| focused == &entry.id);
+                let is_focused =
+                    !menu_owns_focus && focus.is_some_and(|focused| focused == &entry.id);
                 let card = build_grid_card(shared, app, entry, is_selected, is_focused, is_local);
                 grid.attach(
                     &card,
@@ -135,6 +141,7 @@ fn build_list_header(narrow: bool, sort: SortOrder) -> GtkBox {
     let header = GtkBox::new(Orientation::Horizontal, 6);
     header.add_css_class("files-secondary");
     header.add_css_class("files-list-header");
+    header.set_visible(!narrow);
     let marker = Label::new(Some(""));
     marker.set_size_request(20, -1);
     header.append(&marker);
@@ -177,8 +184,16 @@ fn build_list_row(
     is_selected: bool,
     is_focused: bool,
     is_local: bool,
+    selection_len: usize,
 ) -> GtkBox {
-    let row = GtkBox::new(Orientation::Horizontal, 6);
+    let row = GtkBox::new(
+        if app.state.narrow {
+            Orientation::Vertical
+        } else {
+            Orientation::Horizontal
+        },
+        6,
+    );
     row.add_css_class("files-collection-row");
     row.set_widget_name(&format!("row:{}", entry_key(&entry.id)));
     if is_selected {
@@ -186,6 +201,86 @@ fn build_list_row(
     }
     if is_focused {
         row.add_css_class("files-row-focused");
+    }
+
+    if app.state.narrow {
+        row.set_hexpand(true);
+        let top = GtkBox::new(Orientation::Horizontal, 8);
+        top.set_hexpand(true);
+        top.set_valign(Align::Center);
+        let display_name = if is_selected {
+            format!("✓ {}", entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let name = Label::new(Some(&display_name));
+        name.add_css_class("files-row-name");
+        name.set_hexpand(true);
+        name.set_xalign(0.0);
+        name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        top.append(&name);
+        row.append(&top);
+        let mut meta_parts = vec![entry.type_label()];
+        if entry.kind == crate::entry::EntryKind::File {
+            if entry.size.is_some() {
+                meta_parts.push(format_size_optional(entry.size));
+            }
+            meta_parts.push(format_modified(entry.modified));
+        }
+        let meta = Label::new(Some(&meta_parts.join(" · ")));
+        meta.add_css_class("files-row-meta");
+        meta.set_halign(Align::Start);
+        meta.set_xalign(0.0);
+        meta.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        row.append(&meta);
+        let open_with_available = can_offer_open_with(entry, is_local, is_selected, selection_len);
+        let mut open_with_button: Option<GtkButton> = None;
+        if open_with_available {
+            let open_with = GtkButton::new();
+            open_with.set_widget_name(&format!("row-open-with:{}", entry_key(&entry.id)));
+            open_with.add_css_class("files-visual-button");
+            open_with.add_css_class("files-surface-button");
+            open_with.add_css_class("files-row-action");
+            open_with.set_hexpand(true);
+            let visual = GtkBox::new(Orientation::Horizontal, 0);
+            visual.add_css_class("files-control-visual");
+            visual.set_halign(Align::Fill);
+            visual.set_hexpand(true);
+            let label = Label::new(Some("打开方式"));
+            label.add_css_class("files-control-label");
+            label.set_hexpand(true);
+            label.set_halign(Align::Center);
+            visual.append(&label);
+            open_with.set_child(Some(&visual));
+            open_with.update_property(&[Property::Label("打开方式")]);
+            let target = entry.id.clone();
+            let weak = Rc::downgrade(shared);
+            open_with.connect_clicked(move |_| {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let target = target.clone();
+                defer_render(&shared, move |app| app.open_with_apps_for_entry_id(&target));
+            });
+            row.append(&open_with);
+            open_with_button = Some(open_with);
+        }
+        let selected_text = if is_selected { "已选" } else { "未选" };
+        let description = format!(
+            "{}，{}，{}，{}",
+            entry.type_label(),
+            format_size_optional(entry.size),
+            format_modified(entry.modified),
+            selected_text
+        );
+        row.set_accessible_role(AccessibleRole::ListItem);
+        row.update_property(&[
+            Property::Label(&entry.name),
+            Property::Description(&description),
+        ]);
+        row.update_state(&[State::Selected(Some(is_selected))]);
+        attach_row_interactions(&row, shared, entry, is_local, open_with_button.as_ref());
+        return row;
     }
 
     let marker = Label::new(Some(if is_selected { "✓" } else { "" }));
@@ -201,6 +296,7 @@ fn build_list_row(
     row.append(&icon);
 
     let name = Label::new(Some(&entry.name));
+    name.add_css_class("files-row-name");
     name.set_hexpand(true);
     name.set_xalign(0.0);
     name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -245,8 +341,17 @@ fn build_list_row(
     ]);
     row.update_state(&[State::Selected(Some(is_selected))]);
 
-    attach_row_interactions(&row, shared, entry, is_local);
+    attach_row_interactions(&row, shared, entry, is_local, None);
     row
+}
+
+fn can_offer_open_with(
+    entry: &Entry,
+    is_local: bool,
+    is_selected: bool,
+    selection_len: usize,
+) -> bool {
+    is_selected && is_local && selection_len == 1 && entry.kind == crate::entry::EntryKind::File
 }
 
 fn build_grid_card(
@@ -292,17 +397,6 @@ fn build_grid_card(
     name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     name.set_max_width_chars(16);
     card.append(&name);
-    let meta = Label::new(Some(&format!(
-        "{} · {}",
-        entry.type_label(),
-        format_size_optional(entry.size)
-    )));
-    meta.add_css_class("files-secondary");
-    meta.add_css_class("files-grid-meta");
-    meta.set_halign(Align::Center);
-    meta.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    meta.set_max_width_chars(18);
-    card.append(&meta);
 
     let selected_text = if is_selected { "已选" } else { "未选" };
     let description = format!(
@@ -319,7 +413,7 @@ fn build_grid_card(
     ]);
     card.update_state(&[State::Selected(Some(is_selected))]);
 
-    attach_row_interactions(&card, shared, entry, is_local);
+    attach_row_interactions(&card, shared, entry, is_local, None);
     card
 }
 
@@ -328,7 +422,8 @@ fn append_grid_visual(card: &GtkBox, entry: &Entry, thumbnail: Option<Vec<u8>>, 
         let glib_bytes = glib::Bytes::from(&bytes[..]);
         if let Ok(texture) = gdk::Texture::from_bytes(&glib_bytes) {
             let image = Image::from_paintable(Some(&texture));
-            image.set_pixel_size(72);
+            image.set_pixel_size(96);
+            image.set_size_request(152, 96);
             image.set_halign(Align::Center);
             image.add_css_class("files-grid-visual");
             image.set_widget_name(&format!("grid-thumb:{key}"));
@@ -337,7 +432,8 @@ fn append_grid_visual(card: &GtkBox, entry: &Entry, thumbnail: Option<Vec<u8>>, 
         }
     }
     let icon = Image::from_icon_name(theme::icon_name_for(entry.kind, &entry.name));
-    icon.set_pixel_size(64);
+    icon.set_pixel_size(84);
+    icon.set_size_request(84, 84);
     icon.set_halign(Align::Center);
     icon.add_css_class("files-grid-visual");
     icon.add_css_class("files-entry-icon");
@@ -362,12 +458,23 @@ fn attach_row_interactions(
     shared: &SharedApp,
     entry: &Entry,
     is_local: bool,
+    action_button: Option<&GtkButton>,
 ) {
     let click = GestureClick::new();
     click.set_button(1);
     let weak = Rc::downgrade(shared);
     let id = entry.id.clone();
-    click.connect_pressed(move |gesture, n_press, _, _| {
+    let widget_root = widget.upcast_ref::<gtk4::Widget>().downgrade();
+    let action_bounds = action_button.map(|button| button.upcast_ref::<gtk4::Widget>().downgrade());
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if let (Some(root), Some(button)) = (widget_root.upgrade(), action_bounds.as_ref()) {
+            if button
+                .upgrade()
+                .is_some_and(|button| point_in_widget(&root, &button, x, y))
+            {
+                return;
+            }
+        }
         let ctrl = gesture
             .current_event_state()
             .contains(gdk::ModifierType::CONTROL_MASK);
@@ -418,6 +525,22 @@ fn attach_row_interactions(
     if is_local && entry.is_directory() {
         attach_drop_target(widget, shared, entry.path.clone());
     }
+}
+
+pub(crate) fn point_in_widget(
+    root: &gtk4::Widget,
+    target: &impl IsA<gtk4::Widget>,
+    x: f64,
+    y: f64,
+) -> bool {
+    let Some(rect) = target.as_ref().compute_bounds(root) else {
+        return false;
+    };
+    let left = rect.x() as f64;
+    let top = rect.y() as f64;
+    let right = left + rect.width() as f64;
+    let bottom = top + rect.height() as f64;
+    x >= left && x <= right && y >= top && y <= bottom
 }
 
 fn attach_row_drag(
@@ -519,8 +642,11 @@ fn attach_blank_interactions(
     click.set_button(0);
     click.set_propagation_phase(PropagationPhase::Capture);
     let weak = Rc::downgrade(shared);
-    let root_widget = root.clone().upcast::<gtk4::Widget>();
+    let root_widget = root.upcast_ref::<gtk4::Widget>().downgrade();
     click.connect_pressed(move |gesture, _n_press, x, y| {
+        let Some(root_widget) = root_widget.upgrade() else {
+            return;
+        };
         if pointer_inside_item(&root_widget, x, y) {
             return;
         }
@@ -584,6 +710,11 @@ fn attach_keyboard(root: &impl IsA<gtk4::Widget>, shared: &SharedApp) {
         let Some(shared) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
+        if focus_is_row_action(&shared)
+            && matches!(key, gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter)
+        {
+            return glib::Propagation::Proceed;
+        }
         let (entries, focus) = {
             let app = shared.borrow();
             (
@@ -645,6 +776,12 @@ fn attach_keyboard(root: &impl IsA<gtk4::Widget>, shared: &SharedApp) {
         }
     });
     root.add_controller(controller);
+}
+
+pub(crate) fn focus_is_row_action(shared: &SharedApp) -> bool {
+    let app = shared.borrow();
+    gtk4::prelude::GtkWindowExt::focus(&app.window)
+        .is_some_and(|widget| widget.has_css_class("files-row-action"))
 }
 
 fn open_keyboard_menu(
@@ -741,6 +878,33 @@ mod tests {
         }
     }
 
+    fn directory_entry(path: &Path) -> Entry {
+        Entry {
+            id: EntryId::Local {
+                device: 1,
+                inode: 4,
+            },
+            name: "docs".to_string(),
+            path: path.to_path_buf(),
+            kind: EntryKind::Directory,
+            size: None,
+            modified: None,
+            hidden: false,
+            symlink: false,
+        }
+    }
+
+    #[test]
+    fn open_with_is_available_only_for_a_single_selected_local_file() {
+        let file = image_entry(Path::new("/tmp/open-with.txt"));
+        let directory = directory_entry(Path::new("/tmp/docs"));
+        assert!(can_offer_open_with(&file, true, true, 1));
+        assert!(!can_offer_open_with(&file, true, true, 2));
+        assert!(!can_offer_open_with(&file, true, false, 1));
+        assert!(!can_offer_open_with(&file, false, true, 1));
+        assert!(!can_offer_open_with(&directory, true, true, 1));
+    }
+
     #[test]
     fn keyboard_menu_targets_focus_or_blank_without_borrowing_selection() {
         let first = image_entry(Path::new("/tmp/first.png"));
@@ -788,7 +952,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[gtk4::test]
     fn decoded_preview_is_attached_to_the_card_and_revocation_restores_the_icon() {
         let _ = gtk4::init();
         let path = std::env::temp_dir().join(format!(

@@ -106,4 +106,14 @@ mod tests {
         assert!(!selection.contains(&id("b")));
         assert_eq!(selection.focus(), Some(&id("b")));
     }
+
+    #[test]
+    fn clearing_selection_also_clears_item_focus() {
+        let mut selection = Selection::new();
+        selection.select_single(id("a"));
+        selection.set_focus(Some(id("b")));
+        selection.clear();
+        assert!(selection.is_empty());
+        assert_eq!(selection.focus(), None);
+    }
 }

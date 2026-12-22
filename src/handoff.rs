@@ -417,8 +417,8 @@ pub enum HandoffStage {
 impl HandoffStage {
     pub fn title(&self) -> String {
         match self {
-            HandoffStage::Pending { .. } => "正在请求打开终端".to_string(),
-            HandoffStage::Dispatched { .. } => "已提交打开终端".to_string(),
+            HandoffStage::Pending { .. } => "正在打开终端".to_string(),
+            HandoffStage::Dispatched { .. } => "已派发".to_string(),
             HandoffStage::Entered { .. } => "终端已进入目录".to_string(),
             HandoffStage::Cancelled => "已取消".to_string(),
             HandoffStage::Unknown => "结果不明".to_string(),
